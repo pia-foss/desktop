@@ -227,6 +227,7 @@ class PiaVersion
         brandh.defineString('BRAND_WINDOWS_PRODUCT_GUID', Build::BrandInfo['windowsProductGuid'])
         brandh.defineString('BRAND_WINDOWS_SERVICE_NAME', Build::BrandInfo['windowsServiceName'])
         brandh.defineString('BRAND_WINDOWS_WIREGUARD_SERVICE_NAME', Build::BrandInfo['windowsWireguardServiceName'])
+        brandh.defineString('BRAND_WINDOWS_AMNEZIA_SERVICE_NAME', Build::BrandInfo['windowsAmneziaServiceName'])
         brandh.defineLiteral('BRAND_WINDOWS_WFP_PROVIDER', Build::BrandInfo['windowsWfpProvider'])
         brandh.defineString('BRAND_WINDOWS_WFP_PROVIDER_GUID', Build::BrandInfo['windowsWfpProviderGuid'])
         brandh.defineLiteral('BRAND_WINDOWS_WFP_SUBLAYER', Build::BrandInfo['windowsWfpSublayer'])

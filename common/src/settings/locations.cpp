@@ -59,13 +59,6 @@ kapps::regions::Ports Server::servicePorts(Service service) const
         case Service::OpenVpnUdp:
             return openVpnUdpPorts();
         case Service::WireGuard:
-#if defined(Q_OS_WIN)
-            // Windows ships vanilla WireGuard-NT, which cannot apply Amnezia
-            // obfuscation.  Keep AWG servers out of the WireGuard pool so they
-            // are never selected for a connection.
-            if(hasWireGuardAmnezia())
-                return {};
-#endif
             return wireGuardPorts();
         case Service::WireGuardAmnezia:
             return wireGuardAmneziaPorts();

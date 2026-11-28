@@ -173,6 +173,7 @@ std::wstring g_startMenuPath;
 std::wstring g_clientPath;
 std::wstring g_servicePath;
 std::wstring g_wgServicePath;
+std::wstring g_amneziaServicePath;
 std::wstring g_clientDataPath;
 std::wstring g_daemonDataPath;
 std::wstring g_oldDaemonDataPath;

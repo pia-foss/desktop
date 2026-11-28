@@ -75,6 +75,7 @@ Path Path::TapDriverDir;
 Path Path::WfpCalloutDriverDir;
 Path Path::DcoDriverDir;
 Path Path::WireguardServiceExecutable;
+Path Path::AmneziaServiceExecutable;
 Path Path::WireguardConfigFile;
 #elif defined(Q_OS_MAC)
 Path Path::SplitTunnelKextPath;
@@ -307,6 +308,7 @@ void Path::initializePostApp()
     WfpCalloutDriverDir = BaseDir / "wfp_callout";
     DcoDriverDir = BaseDir / "dco";
     WireguardServiceExecutable = BaseDir / BRAND_CODE "-wgservice.exe";
+    AmneziaServiceExecutable = BaseDir / BRAND_CODE "-amneziawg-service.exe";
     WireguardConfigFile = DaemonDataDir / "wg" BRAND_CODE "0.conf";
 #elif defined(Q_OS_MAC)
     SplitTunnelKextPath = ExecutableDir / "../Resources/PiaKext.kext";

@@ -30,6 +30,8 @@
 #include "win_daemon.h" // WinNetworkAdapter
 #include <kapps_core/src/win/win_error.h>
 #include <QElapsedTimer>
+#include <QLocalSocket>
+#include <QTimer>
 
 #include <WS2tcpip.h>   // inet_pton()
 #pragma comment(lib, "ws2_32.lib")
@@ -78,23 +80,25 @@ namespace
     // If we need to start/stop the service at any time, but the WinServiceState
     // has reached the Deleted state, it's re-created to try to reopen the
     // service.
-    nullable_t<WinServiceState> &wgServiceState()
+    nullable_t<WinServiceState> &wgServiceState(const wchar_t *serviceName)
     {
-        // This is a function local static to ensure it's destroyed before the
-        // statics used by the logger; WinServiceState traces during
+        // These are function local statics to ensure they're destroyed before
+        // the statics used by the logger; WinServiceState traces during
         // destruction.
-        static nullable_t<WinServiceState> pWgServiceState;
-        return pWgServiceState;
+        static nullable_t<WinServiceState> pNtServiceState;
+        static nullable_t<WinServiceState> pAmneziaServiceState;
+        return (0 == ::wcscmp(serviceName, g_amneziaServiceParams.pName))
+            ? pAmneziaServiceState : pNtServiceState;
     }
 
-    void openWgServiceState()
+    void openWgServiceState(const wchar_t *serviceName)
     {
-        auto &pWgServiceState = wgServiceState();
+        auto &pWgServiceState = wgServiceState(serviceName);
         if(!pWgServiceState || pWgServiceState->lastState() == WinServiceState::State::Deleted)
         {
             qInfo() << "WireGuard service wasn't open, open it now";
             pWgServiceState.clear();
-            pWgServiceState.emplace(std::wstring{g_wireguardServiceParams.pName});
+            pWgServiceState.emplace(std::wstring{serviceName});
         }
     }
 
@@ -156,6 +160,76 @@ namespace
         return w;
     }
 
+    // Task to connect to the AmneziaWG service's UAPI named pipe.
+    //
+    // Connecting to a named pipe can fail in a 'busy' state if the server has
+    // accepted a connection but has not called ConnectNamedPipe() again yet.
+    // Rather than blocking in WaitNamedPipe(), retry after 100ms.  An overall
+    // timeout can be applied with Async::timeout().  Other errors are not
+    // retried.
+    class WinLocalSocketTask : public Task<std::shared_ptr<QLocalSocket>>
+    {
+        Q_OBJECT
+        CLASS_LOGGING_CATEGORY("winlocalsockettask")
+
+    public:
+        explicit WinLocalSocketTask(QString path)
+            : _path{std::move(path)}, _attempts{0}
+        {
+            _totalTime.start();
+            connect();
+        }
+
+    private:
+        void connect();
+
+    private:
+        QString _path;
+        QElapsedTimer _totalTime;
+        unsigned _attempts;
+    };
+
+    void WinLocalSocketTask::connect()
+    {
+        Q_ASSERT(isPending());
+
+        auto keepAlive = sharedFromThis();
+
+        ++_attempts;
+
+        // QLocalSocket expects an overlapped socket handle
+        HANDLE socket = ::CreateFile(qstringWBuf(_path),
+                                     GENERIC_READ|GENERIC_WRITE,
+                                     0,
+                                     nullptr,
+                                     OPEN_EXISTING,
+                                     FILE_FLAG_OVERLAPPED,
+                                     nullptr);
+        if(socket && socket != INVALID_HANDLE_VALUE)
+        {
+            auto pLocalSocket = std::make_shared<QLocalSocket>();
+            bool openSuccess = pLocalSocket->setSocketDescriptor(reinterpret_cast<qintptr>(socket));
+            Q_ASSERT(openSuccess);
+            resolve(std::move(pLocalSocket));
+            return;
+        }
+
+        kapps::core::WinErrTracer connectError{::GetLastError()};
+        if(connectError.code() != ERROR_PIPE_BUSY)
+        {
+            qWarning() << "Failed to connect to pipe" << _path << "after"
+                << _attempts << "attempts -" << traceMsec(_totalTime.elapsed())
+                << connectError;
+            reject({HERE, Error::Code::WireguardNotResponding});
+            return;
+        }
+
+        qWarning() << "Pipe" << _path << "busy after" << _attempts
+            << "attempts -" << traceMsec(_totalTime.elapsed())
+            << "wait and try again";
+        QTimer::singleShot(100, this, &WinLocalSocketTask::connect);
+    }
+
     // Task to locate the WireGuard-NT interface created by the WireGuard
     // service
     class WgInterfaceTask : public Task<std::shared_ptr<NetworkAdapter>>
@@ -163,7 +237,8 @@ namespace
         Q_OBJECT
 
     public:
-        WgInterfaceTask()
+        WgInterfaceTask(Path serviceExecutable)
+            : _serviceExecutable{std::move(serviceExecutable)}
         {
             connect(&WinInterfaceMonitor::instance(), &WinInterfaceMonitor::configChanged,
                     this, &WgInterfaceTask::checkInterface);
@@ -171,6 +246,7 @@ namespace
         }
 
     private:
+        Path _serviceExecutable;
         // Check for the interface, resolve if it exists
         void checkInterface()
         {
@@ -179,7 +255,7 @@ namespace
 
             auto keepAlive = sharedFromThis();
 
-            int findResult = Exec::cmd(Path::WireguardServiceExecutable,
+            int findResult = Exec::cmd(_serviceExecutable,
                                        {QStringLiteral("/findinterface"),
                                         WireguardBackend::interfaceName,
                                         Path::WireguardInterfaceFile});
@@ -229,7 +305,6 @@ namespace
             {
                 qInfo() << "Found adapter" << *pAdapter;
                 qInfo() << "==================================================================";
-                qInfo() << "== WireGuard driver: WireGuard-NT (kernel)";
                 qInfo() << "== Adapter LUID:" << luid;
                 qInfo() << "==================================================================";
                 resolve(std::move(pAdapter));
@@ -259,16 +334,16 @@ void WireguardServiceBackend::cleanFile(const Path &file, const QString &traceNa
     }
 }
 
-Async<void> WireguardServiceBackend::asyncCleanup()
+Async<void> WireguardServiceBackend::asyncCleanup(const wchar_t *serviceName)
 {
     cleanFile(Path::WireguardConfigFile, QStringLiteral("config"));
     cleanFile(Path::WireguardInterfaceFile, QStringLiteral("interface"));
 
-    // Stop the WireGuard service if it is running, then attempt to clean up
-    openWgServiceState();
-    Q_ASSERT(wgServiceState());  // Postcondition of openWgServiceState()
+    // Stop the service if it is running, then attempt to clean up
+    openWgServiceState(serviceName);
+    Q_ASSERT(wgServiceState(serviceName));  // Postcondition of openWgServiceState()
     TraceStopwatch stopwatch{"Stopping WireGuard"};
-    return wgServiceState()->stopIfRunning();
+    return wgServiceState(serviceName)->stopIfRunning();
 }
 
 void WireguardServiceBackend::cleanup()
@@ -281,23 +356,25 @@ void WireguardServiceBackend::cleanup()
     }
 
     _doingInitialCleanup = true;
-    // Stop the service if it was running.  This is asynchronous, just fire and
-    // forget - even if we try to connect before the state change completes, the
-    // start request will be properly serialized with the start (it could still
-    // fail if the service is stuck stopping, which we handle as a normal
+    // Stop both services if either was running.  This is asynchronous, just fire
+    // and forget - even if we try to connect before the state change completes,
+    // the start request will be properly serialized with the start (it could
+    // still fail if the service is stuck stopping, which we handle as a normal
     // failure).
     //
     // Like startService(), this can still block for up to 30 seconds if SCM is
     // busy, which will just block the daemon.
-    return asyncCleanup()
+    return asyncCleanup(g_wireguardServiceParams.pName)
         .timeout(cleanupTimeout)
-        // Try to clean the interface up even if the task above times out or
-        // fails
         ->next([](const Error &err)
         {
-            // The WireGuard-NT interface is removed automatically when the
-            // service stops; the service stop requested above is all the
-            // interface cleanup needed.
+            return asyncCleanup(g_amneziaServiceParams.pName).timeout(cleanupTimeout);
+        })
+        ->next([](const Error &err)
+        {
+            // Both the WireGuard-NT interface and the AmneziaWG Wintun adapter
+            // are removed when their service stops, so the stops requested
+            // above are all the interface cleanup needed.
 
             _doingInitialCleanup = false;
             qInfo() << "WireGuard initial cleanup finished";
@@ -305,7 +382,8 @@ void WireguardServiceBackend::cleanup()
         ->runUntilFinished();
 }
 
-WireguardServiceBackend::WireguardServiceBackend()
+WireguardServiceBackend::WireguardServiceBackend(bool amnezia)
+    : _amnezia{amnezia}
 {
 }
 
@@ -315,18 +393,37 @@ WireguardServiceBackend::~WireguardServiceBackend()
     // request to stop the service since it is asynchronous.
 }
 
+const wchar_t *WireguardServiceBackend::serviceName() const
+{
+    return _amnezia ? g_amneziaServiceParams.pName : g_wireguardServiceParams.pName;
+}
+
+Path WireguardServiceBackend::serviceExecutable() const
+{
+    return _amnezia ? Path::AmneziaServiceExecutable : Path::WireguardServiceExecutable;
+}
+
+QString WireguardServiceBackend::amneziaPipePath()
+{
+    // amneziawg-go exposes the standard WireGuard UAPI on this pipe.  The
+    // prefix is AmneziaWG, not WireGuard.
+    return QStringLiteral(R"(\\.\pipe\ProtectedPrefix\Administrators\AmneziaWG\%1)")
+        .arg(interfaceName);
+}
+
 auto WireguardServiceBackend::createInterface(wg_device &wgDev,
                                               const std::optional<AmneziaObfuscation> &obfuscation,
                                               const QPair<QHostAddress, int> &peerIpNet)
     -> Async<std::shared_ptr<NetworkAdapter>>
 {
-    // WireGuard-NT cannot apply Amnezia obfuscation.  Refuse to create the
-    // interface rather than silently writing a vanilla config, which would
-    // only fail later as a hard-to-diagnose handshake timeout.
-    if(obfuscation.has_value())
+    // The backend must match the endpoint.  WireGuard-NT cannot apply Amnezia
+    // parameters, and the AmneziaWG service must not be used for a plain
+    // endpoint.  Refuse rather than silently writing a config that would only
+    // fail later as a hard-to-diagnose handshake timeout.
+    if(obfuscation.has_value() != _amnezia)
     {
-        qWarning() << "Obfuscation parameters were passed to the WireGuard-NT"
-                      " service backend, which cannot apply them";
+        qWarning() << "Obfuscation mismatch - endpoint obfuscated:"
+                   << obfuscation.has_value() << "backend amnezia:" << _amnezia;
         return Async<std::shared_ptr<NetworkAdapter>>::reject({HERE, Error::Code::WireguardCreateDeviceFailed});
     }
 
@@ -355,6 +452,22 @@ auto WireguardServiceBackend::createInterface(wg_device &wgDev,
 
         if(wgDev.flags & WGDEVICE_HAS_LISTEN_PORT)
             conf << "ListenPort = " << wgDev.listen_port << endl;
+
+        if(obfuscation.has_value())
+        {
+            // AmneziaWG obfuscation parameters, passed through by the service
+            // to amneziawg-go's UAPI.  WireGuard-NT has no equivalent.
+            const auto &obf = obfuscation.value();
+            conf << "Jc = " << obf.junkCount << endl;
+            conf << "Jmin = " << obf.junkMinSize << endl;
+            conf << "Jmax = " << obf.junkMaxSize << endl;
+            conf << "S1 = " << obf.initSeed1 << endl;
+            conf << "S2 = " << obf.initSeed2 << endl;
+            conf << "H1 = " << obf.headerChecksum1 << endl;
+            conf << "H2 = " << obf.headerChecksum2 << endl;
+            conf << "H3 = " << obf.headerChecksum3 << endl;
+            conf << "H4 = " << obf.headerChecksum4 << endl;
+        }
 
         conf << endl; // Blank line; just for readability
 
@@ -408,16 +521,26 @@ auto WireguardServiceBackend::createInterface(wg_device &wgDev,
         }
     }
 
-    // Before trying to start the WireGuard service, ensure that it was stopped.
-    // If a prior run tried to start WireGuard and was unable to stop it, this
-    // ensures that we are not stuck unable to start WireGuard since it was
-    // already running - subsequent attempts will try to stop it and continue if
-    // it can be stopped.
-    openWgServiceState();
-    Q_ASSERT(wgServiceState());  // Postcondition of openWgServiceState()
+    // Capture value copies before async continuations so cancelling or timing
+    // out createInterface() cannot dereference a destroyed backend.
+    const wchar_t *svcName = serviceName();
+    const wchar_t *otherSvcName = _amnezia ? g_wireguardServiceParams.pName
+                                           : g_amneziaServiceParams.pName;
+    const Path svcExe = serviceExecutable();
+
+    // Ensure both services are stopped (starting with the other backend if we
+    // switched modes) so neither holds onto the wgpia0 adapter name.
+    openWgServiceState(otherSvcName);
+    Q_ASSERT(wgServiceState(otherSvcName));
     TraceStopwatch stopwatch{"Stopping WireGuard if it was running"};
-    return wgServiceState()->stopIfRunning()
-        ->next([](const Error &err)
+    return wgServiceState(otherSvcName)->stopIfRunning()
+        ->next([svcName](const Error &err)
+        {
+            openWgServiceState(svcName);
+            Q_ASSERT(wgServiceState(svcName));
+            return wgServiceState(svcName)->stopIfRunning();
+        })
+        ->next([svcName](const Error &err)
         {
             // Start the service asynchronously.  However, it is still possible for
             // StartServiceW() to block for up to 30 seconds if SCM is busy.  If that
@@ -425,11 +548,11 @@ auto WireguardServiceBackend::createInterface(wg_device &wgDev,
             // thread, but then start/stop controls would just queue up on the worker
             // thread, which is not much better.
             TraceStopwatch stopwatch{"Starting WireGuard"};
-            openWgServiceState();
-            Q_ASSERT(wgServiceState()); // Postcondition of openWgServiceState()
-            return wgServiceState()->startService();
+            openWgServiceState(svcName);
+            Q_ASSERT(wgServiceState(svcName)); // Postcondition of openWgServiceState()
+            return wgServiceState(svcName)->startService();
         })
-        ->next([](const Error &err) -> Async<std::shared_ptr<NetworkAdapter>>
+        ->next([svcExe](const Error &err) -> Async<std::shared_ptr<NetworkAdapter>>
         {
             // Remove the config file, prevent the user from accidentally
             // starting the service with stale configuration
@@ -445,20 +568,34 @@ auto WireguardServiceBackend::createInterface(wg_device &wgDev,
                 return Async<std::shared_ptr<NetworkAdapter>>::reject({HERE, Error::Code::WireguardCreateDeviceFailed});
             }
 
-            // The service was started.  The service reports that it's started
-            // after opening the named pipe, so we don't delay waiting for the
-            // named pipe to show up.
-            //
-            // The interface doesn't show up immediately though, the service
-            // signals that it has started before creating the interface to
-            // avoid SCM deadlocks.
-            qInfo() << "WireGuard started, find the WireGuard-NT interface";
-            return Async<WgInterfaceTask>::create();
+            // The service was started.  The interface doesn't show up
+            // immediately though, the service signals that it has started
+            // before creating the interface to avoid SCM deadlocks.
+            qInfo() << "WireGuard started, find the tunnel interface";
+            return Async<WgInterfaceTask>::create(svcExe);
         });
 }
 
 auto WireguardServiceBackend::getStatus() -> Async<WgDevPtr>
 {
+    if(_amnezia)
+    {
+        // The AmneziaWG service speaks the WireGuard userspace IPC protocol on
+        // its named pipe.  It allows one request per connection, so each stat
+        // poll opens a new connection.
+        return Async<WinLocalSocketTask>::create(amneziaPipePath())
+            ->then([](const std::shared_ptr<QLocalSocket> &pSocket)
+            {
+                Q_ASSERT(pSocket);  // Postcondition of WinLocalSocketTask
+                return Async<WireguardDeviceStatusTask>::create(pSocket);
+            })
+            ->then([](const std::shared_ptr<WgDevStatus> &pDev)
+            {
+                Q_ASSERT(pDev); // Postcondition of WireguardDeviceStatusTask
+                return WgDevPtr{pDev, &pDev->device()};
+            });
+    }
+
     // Retrieve the status from the service executable's /getconfig command
     // (JSON output)
     return Async<WgServiceCliTask>::create(interfaceName)
@@ -472,7 +609,7 @@ auto WireguardServiceBackend::getStatus() -> Async<WgDevPtr>
 
 Async<void> WireguardServiceBackend::shutdown()
 {
-    return asyncCleanup();
+    return asyncCleanup(serviceName());
 }
 
 #include "wireguardservicebackend.moc"

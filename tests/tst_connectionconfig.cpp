@@ -206,8 +206,7 @@ private slots:
         QVERIFY(config.wireguardObfuscation() == false);
     }
 
-    // Enabling the setting is captured, except on Windows where AmneziaWG is
-    // not supported at all
+    // Enabling the setting is captured for WireGuard connections
     void testWireguardObfuscationEnabled()
     {
         DaemonSettings settings;
@@ -218,11 +217,7 @@ private slots:
         settings.wireguardObfuscation(true);
         account.token("BABA");
         ConnectionConfig config{settings, state, account};
-#if defined(Q_OS_WIN)
-        QVERIFY(config.wireguardObfuscation() == false);
-#else
         QVERIFY(config.wireguardObfuscation() == true);
-#endif
     }
 
     // Toggling obfuscation has to reconnect to apply
@@ -239,12 +234,7 @@ private slots:
         settings.wireguardObfuscation(true);
         ConnectionConfig configOn{settings, state, account};
 
-#if defined(Q_OS_WIN)
-        // The setting is ignored on Windows, so nothing changes
-        QVERIFY(!configOff.hasChanged(configOn));
-#else
         QVERIFY(configOff.hasChanged(configOn));
-#endif
     }
 
     // A DIP uses the DIP remote port settings, other regions use the regular

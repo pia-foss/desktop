@@ -30,8 +30,11 @@ void UninstallWgServiceTask::execute()
     LOG("Uninstalling WireGuard service");
     _listener->setCaption(IDS_CAPTION_UNREGISTERINGSERVICE);
 
+    ServiceStatus status;
+    ServiceStatus amneziaStatus;
+
 retry:
-    ServiceStatus status = uninstallService(g_wireguardServiceParams.pName);
+    status = uninstallService(g_wireguardServiceParams.pName);
     if (status != ServiceNotInstalled && status != ServiceRebootNeeded)
         UninstallExistingServiceTask::reinstallOnRollback();
     if (status == ServiceRebootNeeded)
@@ -40,6 +43,19 @@ retry:
     {
         InstallerError::raise(Abort | Retry, IDS_MB_WIREGUARDUNINSTALLFAILED);
         goto retry;
+    }
+
+    LOG("Uninstalling AmneziaWG service");
+retryAmnezia:
+    amneziaStatus = uninstallService(g_amneziaServiceParams.pName);
+    if (amneziaStatus != ServiceNotInstalled && amneziaStatus != ServiceRebootNeeded)
+        UninstallExistingServiceTask::reinstallOnRollback();
+    if (amneziaStatus == ServiceRebootNeeded)
+        g_rebootAfterInstall = true;
+    if (amneziaStatus == ServiceUninstallFailed || amneziaStatus == ServiceTimeout)
+    {
+        InstallerError::raise(Abort | Retry, IDS_MB_WIREGUARDUNINSTALLFAILED);
+        goto retryAmnezia;
     }
 }
 
@@ -58,9 +74,12 @@ void InstallWgServiceTask::execute()
     LOG("Installing WireGuard service");
     _listener->setCaption(IDS_CAPTION_REGISTERINGSERVICE);
 
+    ServiceStatus status;
+    ServiceStatus amneziaStatus;
+
 retry:
-    ServiceStatus status = installWireguardService(g_wgServicePath.c_str(),
-                                                   g_daemonDataPath.c_str());
+    status = installWireguardService(g_wgServicePath.c_str(),
+                                     g_daemonDataPath.c_str());
 
     switch(status)
     {
@@ -70,13 +89,39 @@ retry:
         UninstallExistingServiceTask::reinstallOnRollback();
         // fallthrough
     case ServiceInstalled:
-        return;
+        break;
     default:
     case ServiceInstallFailed:
     case ServiceUpdateFailed:
         // This error is ignorable; OpenVPN connectivity will still work.
-        InstallerError::raise(Abort | Retry | Ignore, IDS_MB_WIREGUARDINSTALLFAILED);
+        if (InstallerError::raise(Abort | Retry | Ignore, IDS_MB_WIREGUARDINSTALLFAILED) == Ignore)
+            break;
         goto retry;
+    case ServiceRebootNeeded:
+        InstallerError::abort(IDS_MB_SERVICEREBOOTNEEDED);
+    }
+
+    // The AmneziaWG service carries obfuscated WireGuard connections; the
+    // WireGuard-NT service installed above cannot apply Amnezia parameters.
+    LOG("Installing AmneziaWG service");
+retryAmnezia:
+    amneziaStatus = installAmneziaService(g_amneziaServicePath.c_str(),
+                                          g_daemonDataPath.c_str());
+
+    switch(amneziaStatus)
+    {
+    case ServiceUpdated:
+        UninstallExistingServiceTask::reinstallOnRollback();
+        // fallthrough
+    case ServiceInstalled:
+        return;
+    default:
+    case ServiceInstallFailed:
+    case ServiceUpdateFailed:
+        // Ignorable; plain WireGuard and OpenVPN connectivity still work.
+        if (InstallerError::raise(Abort | Retry | Ignore, IDS_MB_WIREGUARDINSTALLFAILED) == Ignore)
+            return;
+        goto retryAmnezia;
     case ServiceRebootNeeded:
         InstallerError::abort(IDS_MB_SERVICEREBOOTNEEDED);
     }
@@ -86,6 +131,8 @@ void InstallWgServiceTask::rollback()
 {
     int result = uninstallService(g_wireguardServiceParams.pName);
     LOG("Rollback WireGuard uninstall returned %d", result);
+    result = uninstallService(g_amneziaServiceParams.pName);
+    LOG("Rollback AmneziaWG uninstall returned %d", result);
 }
 
 

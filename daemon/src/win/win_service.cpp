@@ -202,25 +202,32 @@ int getSvcStatusExitCode(ServiceStatus status)
 
 int WinService::installService()
 {
-    // Install both the daemon and Wireguard services.  This is used by the
-    // installer to roll back to a prior installation.  (It can also be used to
-    // repair an installation, but usually it's recommended to just re-run the
-    // installer.)
+    // Install the daemon, WireGuard, and AmneziaWG services.  This is used by
+    // the installer to roll back to a prior installation.  (It can also be
+    // used to repair an installation, but usually it's recommended to just
+    // re-run the installer.)
     auto daemonStatus = ::installDaemonService(qUtf16Printable(QCoreApplication::applicationFilePath()));
     auto wireguardStatus = ::installWireguardService(qUtf16Printable(Path::WireguardServiceExecutable),
                                                      qUtf16Printable(Path::DaemonDataDir));
-    return std::max(getSvcStatusExitCode(daemonStatus), getSvcStatusExitCode(wireguardStatus));
+    auto amneziaStatus = ::installAmneziaService(qUtf16Printable(Path::AmneziaServiceExecutable),
+                                                 qUtf16Printable(Path::DaemonDataDir));
+    return std::max({getSvcStatusExitCode(daemonStatus),
+                     getSvcStatusExitCode(wireguardStatus),
+                     getSvcStatusExitCode(amneziaStatus)});
 }
 
 int WinService::uninstallService()
 {
-    // Uninstall both the daemon and Wireguard services.  This command isn't
-    // really used - the installer/uninstaller don't use it, and it's not often
-    // used for troubleshooting - but it's here in case something really goes
-    // wrong that requires manual repair.
+    // Uninstall the daemon, WireGuard, and AmneziaWG services.  This command
+    // isn't really used - the installer/uninstaller don't use it, and it's not
+    // often used for troubleshooting - but it's here in case something really
+    // goes wrong that requires manual repair.
     auto daemonStatus = ::uninstallService(g_daemonServiceParams.pName);
     auto wireguardStatus = ::uninstallService(g_wireguardServiceParams.pName);
-    return std::max(getSvcStatusExitCode(daemonStatus), getSvcStatusExitCode(wireguardStatus));
+    auto amneziaStatus = ::uninstallService(g_amneziaServiceParams.pName);
+    return std::max({getSvcStatusExitCode(daemonStatus),
+                     getSvcStatusExitCode(wireguardStatus),
+                     getSvcStatusExitCode(amneziaStatus)});
 }
 
 int WinService::startService()

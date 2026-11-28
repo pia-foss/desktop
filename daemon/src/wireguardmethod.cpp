@@ -584,7 +584,9 @@ void WireguardMethod::createInterface(const WireguardKeypair &clientKeypair,
     }
 #endif
 #if defined(Q_OS_WIN)
-    _pBackend.reset(new WireguardServiceBackend{});
+    // WireGuard-NT for plain endpoints, AmneziaWG (userspace) for obfuscated
+    // ones - the kernel driver cannot apply Amnezia parameters.
+    _pBackend.reset(new WireguardServiceBackend{authResult._obfuscation.has_value()});
 #endif
 #if defined(Q_OS_UNIX)
     // On Linux, the kernel backend is preferred, but if that's not suitable,
@@ -1193,8 +1195,10 @@ void WireguardMethod::run(const ConnectionConfig &connectingConfig,
     }
 
     QHostAddress wgHost{vpnServer.ip()};
-    // Just use default port, choices for WG ports are not provided currently
-    quint16 wgPort{vpnServer.defaultServicePort(Service::WireGuard)};
+    const bool useAmnezia = vpnServer.hasWireGuardAmnezia();
+    // AWG endpoints authenticate on the Amnezia port, not the plain WG port.
+    quint16 wgPort{vpnServer.defaultServicePort(useAmnezia ? Service::WireGuardAmnezia
+                                                           : Service::WireGuard)};
     if(wgHost.isNull() || !wgPort)
     {
         qWarning() << "WireGuard host" << vpnServer.ip() << ":" << wgPort
@@ -1217,7 +1221,6 @@ void WireguardMethod::run(const ConnectionConfig &connectingConfig,
     qInfo() << "Authenticating with server" << authHost
         << "with expected common name" << certCommonName;
 
-    const bool useAmnezia = vpnServer.hasWireGuardAmnezia();
     QString resource = useAmnezia
         ? QStringLiteral("add-awg-key?pubkey=")
         : QStringLiteral("addKey?pubkey=");

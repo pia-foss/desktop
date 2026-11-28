@@ -302,10 +302,8 @@ Item {
     id: obfuscationMismatch
     title: errorHeaderTitle
 
-    // Whether the setting applies at all.  Windows ships vanilla WireGuard-NT,
-    // which never uses AmneziaWG.
-    readonly property bool obfuscationApplies: Qt.platform.os !== "windows" &&
-      Daemon.settings.method === "wireguard"
+    // Whether the setting applies at all.
+    readonly property bool obfuscationApplies: Daemon.settings.method === "wireguard"
     // The location that would be used, which is what the setting is checked
     // against - null if no locations are known yet.
     readonly property var nextLocation: Daemon.state.vpnLocations.nextLocation

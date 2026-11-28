@@ -74,6 +74,7 @@ extern std::wstring g_startMenuPath;
 extern std::wstring g_clientPath;
 extern std::wstring g_servicePath;
 extern std::wstring g_wgServicePath;
+extern std::wstring g_amneziaServicePath;
 extern std::wstring g_clientDataPath;
 extern std::wstring g_daemonDataPath;
 extern std::wstring g_oldDaemonDataPath;

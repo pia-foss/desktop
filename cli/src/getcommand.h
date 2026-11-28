@@ -29,8 +29,8 @@
 namespace GetSetType
 {
     extern const QString connectionState, debugLogging, portForward, requestPortForward, protocol,
-                         region, regions, vpnIp, pubIp, allowLAN, daemonState, daemonSettings,
-                         daemonData, daemonAccount;
+                         region, regions, vpnIp, pubIp, allowLAN, wireguardObfuscation,
+                         daemonState, daemonSettings, daemonData, daemonAccount;
 }
 
 namespace GetSetValue

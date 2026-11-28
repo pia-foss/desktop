@@ -39,6 +39,7 @@ namespace GetSetType
     const QString vpnIp{QStringLiteral("vpnip")};
     const QString pubIp{QStringLiteral("pubip")};
     const QString allowLAN{ QStringLiteral("allowlan") };
+    const QString wireguardObfuscation{QStringLiteral("wireguardobfuscation")};
     const QString daemonState{QStringLiteral("daemon-state")};
     const QString daemonSettings{QStringLiteral("daemon-settings")};
     const QString daemonData{QStringLiteral("daemon-data")};
@@ -193,6 +194,7 @@ namespace
         {GetSetType::vpnIp, {QStringLiteral("Current VPN IP address"), {}}},
         {GetSetType::pubIp, {QStringLiteral("Current public IP address"), {}}},
         {GetSetType::allowLAN, {QStringLiteral("Whether to allow LAN traffic"), {}}},
+        {GetSetType::wireguardObfuscation, {QStringLiteral("Whether WireGuard Amnezia obfuscation is enabled"), {}}},
         {GetSetType::region, {QStringLiteral("Currently selected region (or \"auto\")"), {}}}
     };
 
@@ -380,6 +382,11 @@ namespace
             bool enabled = client.connection().settings.allowLAN();
             return GetSetValue::getBooleanText(enabled);
         }
+        else if(type == GetSetType::wireguardObfuscation)
+        {
+            bool enabled = client.connection().settings.wireguardObfuscation();
+            return GetSetValue::getBooleanText(enabled);
+        }
         else
         {
             // exec() prevents this by checking the type with checkParams()
@@ -443,6 +450,11 @@ namespace
         else if (_type == GetSetType::allowLAN)
         {
             QObject::connect(&client.connection().settings, &DaemonSettings::allowLANChanged,
+                             this, func);
+        }
+        else if(_type == GetSetType::wireguardObfuscation)
+        {
+            QObject::connect(&client.connection().settings, &DaemonSettings::wireguardObfuscationChanged,
                              this, func);
         }
         else
