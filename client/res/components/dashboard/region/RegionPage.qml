@@ -46,9 +46,8 @@ FocusScope {
     serviceLocations: Daemon.state.vpnLocations
     portForwardEnabled: Daemon.settings.portForward
     obfuscationMode: {
-      // The setting only affects WireGuard connections, and Windows ships
-      // vanilla WireGuard-NT, which never uses AmneziaWG
-      if(Qt.platform.os === "windows" || Daemon.settings.method !== "wireguard")
+      // The setting only affects WireGuard connections
+      if(Daemon.settings.method !== "wireguard")
         return ""
       return Daemon.settings.wireguardObfuscation ? "on" : "off"
     }

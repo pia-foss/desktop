@@ -118,7 +118,8 @@ WinDaemon::WinDaemon(QObject* parent)
             Path::OpenVPNExecutable,
             Path::SupportToolExecutable,
             Path::SsLocalExecutable,
-            Path::WireguardServiceExecutable
+            Path::WireguardServiceExecutable,
+            Path::AmneziaServiceExecutable
         };
     config.resolverExecutables = std::vector<std::wstring>
         {
@@ -632,10 +633,11 @@ void WinDaemon::RPC_checkDriverState()
 namespace
 {
     const std::string sectDelim{"\r\n>>>  ["};
-    const std::array<std::string, 3> setupapiLogPatterns
+    const std::array<std::string, 4> setupapiLogPatterns
     {
         "wintun.inf",
         "pia-wgservice.exe",
+        "pia-amneziawg-service.exe",
         "pia-ovpn-dco.inf"
     };
 }
@@ -763,6 +765,8 @@ void WinDaemon::writePlatformDiagnostics(DiagnosticsFile &file)
 
     // Wireguard logs
     file.writeCommand("WireGuard Logs", Path::WireguardServiceExecutable,
+                      QStringList{QStringLiteral("/dumplog"), Path::ConfigLogFile});
+    file.writeCommand("AmneziaWG Logs", Path::AmneziaServiceExecutable,
                       QStringList{QStringLiteral("/dumplog"), Path::ConfigLogFile});
 
     // Whether the official WireGuard app is installed - it can sometimes cause problems

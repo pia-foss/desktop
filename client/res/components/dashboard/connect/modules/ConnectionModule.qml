@@ -94,9 +94,9 @@ MovableModule {
       metricName: SettingsMessages.remotePortSetting
       iconPath: Theme.dashboard.connectionModulePortImage
       metricValue: {
-        // WireGuard always uses 1337 currently
+        // WireGuard uses 1337; AmneziaWG obfuscation uses 1338
         if(showWireguard)
-          return "1337"
+          return Daemon.settings.wireguardObfuscation ? "1338" : "1337"
         // When connected, show the actual transport used
         if(Daemon.state.connectionState === "Connected" && Daemon.state.actualTransport)
           return Daemon.state.actualTransport.port.toString()

@@ -601,6 +601,7 @@ DWORD Installer::workerThreadMain()
         g_clientPath = g_installPath + L"\\" BRAND_CODE "-client.exe";
         g_servicePath = g_installPath + L"\\" BRAND_CODE "-service.exe";
         g_wgServicePath = g_installPath + L"\\" BRAND_CODE "-wgservice.exe";
+        g_amneziaServicePath = g_installPath + L"\\" BRAND_CODE "-amneziawg-service.exe";
 
         g_daemonDataPath = g_installPath + L"\\data";
         g_oldDaemonDataPath = getShellFolder(CSIDL_COMMON_APPDATA) + L"\\" PIA_PRODUCT_NAME;
@@ -642,9 +643,10 @@ DWORD Installer::workerThreadMain()
         // Stop the existing daemon service; restart it if we roll back
         tasks.addNew<StopExistingServiceTask>(g_daemonServiceParams.pName, true);
 
-        // Stopping the daemon should also stop the Wireguard service, but stop
-        // it explicitly for robustness.  Don't restart it if we roll back.
+        // Stopping the daemon should also stop the Wireguard services, but stop
+        // them explicitly for robustness.  Don't restart them if we roll back.
         tasks.addNew<StopExistingServiceTask>(g_wireguardServiceParams.pName, false);
+        tasks.addNew<StopExistingServiceTask>(g_amneziaServiceParams.pName, false);
 
         // Uninstall the existing service.  Execution is a no-op in installer,
         // but rollback is needed even in installer - it restores the old

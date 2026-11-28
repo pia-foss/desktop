@@ -37,6 +37,7 @@ namespace
         {GetSetType::region, QStringLiteral("Select a region (or \"auto\")")},
         {GetSetType::requestPortForward, QStringLiteral("Whether to request a forwarded port on the next connection attempt")},
         {GetSetType::allowLAN, QStringLiteral("Whether to allow LAN traffic")},
+        {GetSetType::wireguardObfuscation, QStringLiteral("Whether to obfuscate WireGuard traffic with AmneziaWG")},
         {wireguardPingTimeoutType, QStringLiteral("Set WireGuard ping timeout in seconds (allowed: 15, 30, 60, 120)")}
     };
 
@@ -90,6 +91,13 @@ namespace
             QJsonValue newValue = enabled;
             QJsonObject newSettings;
             newSettings.insert(QStringLiteral("allowLAN"), newValue);
+            return {newSettings};
+        }
+        else if(params[1] == GetSetType::wireguardObfuscation)
+        {
+            bool enabled = GetSetValue::parseBooleanParam(params[2]);
+            QJsonObject newSettings;
+            newSettings.insert(QStringLiteral("wireguardObfuscation"), enabled);
             return {newSettings};
         }
         else if(params[1] == wireguardPingTimeoutType)

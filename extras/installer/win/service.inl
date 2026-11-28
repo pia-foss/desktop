@@ -211,6 +211,14 @@ const ServiceParams g_wireguardServiceParams
     ServiceParams::Flags::UnrestrictedSid
 };
 
+const ServiceParams g_amneziaServiceParams
+{
+    L"" BRAND_WINDOWS_AMNEZIA_SERVICE_NAME,
+    L"" PIA_PRODUCT_NAME " AmneziaWG Service",
+    SERVICE_DEMAND_START,
+    ServiceParams::Flags::UnrestrictedSid
+};
+
 std::wstring quotePath(LPCWSTR path)
 {
     std::wstring quoted;
@@ -422,6 +430,22 @@ ServiceStatus installWireguardService(LPCWSTR wireguardPath, LPCWSTR dataDirPath
     svcCommand += L"\\wg" BRAND_CODE "0.conf\" \""
                   L"" BRAND_NAME L" WireGuard\"";
     return installService(svcCommand.c_str(), g_wireguardServiceParams);
+}
+
+ServiceStatus installAmneziaService(LPCWSTR amneziaPath, LPCWSTR dataDirPath)
+{
+    // The startup command is:
+    // "...\pia-amneziawg-service.exe" "...\data\wgpia0.conf" "PrivateInternetAccessAmnezia"
+    // The third argument is the SCM service name the executable registers with;
+    // it is distinct from the tunnel name, which selects the Wintun adapter.
+    std::wstring svcCommand;
+    svcCommand += '"';
+    svcCommand += amneziaPath;
+    svcCommand += L"\" \"";
+    svcCommand += dataDirPath;
+    svcCommand += L"\\wg" BRAND_CODE "0.conf\" \""
+                  L"" BRAND_WINDOWS_AMNEZIA_SERVICE_NAME L"\"";
+    return installService(svcCommand.c_str(), g_amneziaServiceParams);
 }
 
 // Uninstall the driver INF with the specified hardware ID.  Relies on

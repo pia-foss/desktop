@@ -390,8 +390,7 @@ public:
     bool wireguardUseKernel() const {return _wireguardUseKernel;}
 
     // For the WireGuard method only, whether to obfuscate the connection with
-    // Amnezia.  Only servers matching this setting are used.  Always false on
-    // Windows, which ships vanilla WireGuard-NT.
+    // Amnezia.  Only servers matching this setting are used.
     bool wireguardObfuscation() const {return _wireguardObfuscation;}
 
     int mtu() const {return _mtu;}

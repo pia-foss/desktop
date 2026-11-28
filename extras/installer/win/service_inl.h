@@ -105,6 +105,7 @@ struct ServiceParams
 
 extern const ServiceParams g_daemonServiceParams;
 extern const ServiceParams g_wireguardServiceParams;
+extern const ServiceParams g_amneziaServiceParams;
 
 std::wstring quotePath(LPCWSTR path);
 ServiceStatus installService(LPCWSTR command, const ServiceParams &params);
@@ -116,6 +117,9 @@ ServiceStatus installDaemonService(LPCWSTR daemonPath);
 // Install the Wireguard service (uses the wireguard executable path, data
 // directory path (for the config file), and wireguard service params)
 ServiceStatus installWireguardService(LPCWSTR wireguardPath, LPCWSTR dataDirPath);
+// Install the AmneziaWG service (amneziawg-go + Wintun), used for obfuscated
+// WireGuard connections.  Same arguments as installWireguardService().
+ServiceStatus installAmneziaService(LPCWSTR amneziaPath, LPCWSTR dataDirPath);
 
 // Driver package INFs accumulated for removal, shared by the driver
 // uninstall code.

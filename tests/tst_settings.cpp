@@ -500,12 +500,9 @@ private slots:
         QVERIFY(pObfuscated);
         QCOMPARE(pObfuscated->hasPlainWireGuard(), false);
         QCOMPARE(pObfuscated->hasObfuscatedWireGuard(), true);
-#if !defined(Q_OS_WIN)
         //The AmneziaWG server is part of the WireGuard pool, which is why the
-        //plain check can't just ask for Service::WireGuard.  Windows keeps
-        //these servers out of that pool entirely.
+        //plain check can't just ask for Service::WireGuard.
         QCOMPARE(pObfuscated->hasService(Service::WireGuard), true);
-#endif
 
         const auto &pBoth = locs.at("both");
         QVERIFY(pBoth);

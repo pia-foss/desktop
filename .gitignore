@@ -38,3 +38,6 @@ Gemfile.lock
 
 # Ruby coverage results from simplecov
 coverage
+
+# Built Windows AmneziaWG service (compiled from deps/amneziawg-service)
+/deps/built/win/*/pia-amneziawg-service.exe

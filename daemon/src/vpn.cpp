@@ -710,13 +710,7 @@ ConnectionConfig::ConnectionConfig(DaemonSettings &settings, StateModel &state,
     else if(_method == Method::Wireguard)
     {
         _wireguardUseKernel = settings.wireguardUseKernel();
-#if defined(Q_OS_WIN)
-        // WireGuard-NT cannot apply Amnezia obfuscation, so it is never used
-        // on Windows regardless of the setting
-        _wireguardObfuscation = false;
-#else
         _wireguardObfuscation = settings.wireguardObfuscation();
-#endif
     }
 
     // The port forwarding setting is more complex, because changes are

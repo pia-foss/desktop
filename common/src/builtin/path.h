@@ -200,6 +200,8 @@ public:
     static Path DcoDriverDir;
     // wgservice executable (Userspace Wireguard implementation - Windows)
     static Path WireguardServiceExecutable;
+    // AmneziaWG service executable (amneziawg-go + Wintun - Windows)
+    static Path AmneziaServiceExecutable;
     // Wireguard config file (Userspace Wireguard implementation - Windows)
     static Path WireguardConfigFile;
 #endif

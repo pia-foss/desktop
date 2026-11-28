@@ -22,6 +22,7 @@
     "windowsProductGuid": "{33023371-7761-4F81-BBB1-0E0D0D175ACF}",
     "windowsServiceName": "PrivateInternetAccessService",
     "windowsWireguardServiceName": "PrivateInternetAccessWireguard",
+    "windowsAmneziaServiceName": "PrivateInternetAccessAmnezia",
     "windowsWfpProvider": "{ 0x8de3850, 0xa416, 0x4c47, { 0xb3, 0xad, 0x65, 0x7c, 0x5e, 0xf1, 0x40, 0xfb } }",
     "windowsWfpProviderGuid": "{08de3850-a416-4c47-b3ad-657c5ef140fb}",
     "windowsWfpSublayer": "{ 0xf31e288d, 0xde5a, 0x4522, { 0x94, 0x58, 0xde, 0x14, 0xeb, 0xd0, 0xa3, 0xf8 } }",

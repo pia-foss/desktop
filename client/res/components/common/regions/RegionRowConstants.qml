@@ -54,7 +54,7 @@ Item {
   // Whether a location has servers matching the given obfuscation mode - "on"
   // needs AmneziaWG servers, "off" needs vanilla WireGuard servers.
   // 'obfuscationMode' is "" when the setting doesn't apply (any method other
-  // than WireGuard, or Windows, which never uses AmneziaWG).
+  // than WireGuard).
   function locationMatchesObfuscation(location, obfuscationMode) {
     if(obfuscationMode === "on")
       return location.hasObfuscatedWireGuard

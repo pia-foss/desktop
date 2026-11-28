@@ -29,9 +29,13 @@
 // WireguardServiceBackend is a Wireguard userspace implementation using the
 // Windows service backend.
 //
-// Configuration occurs by writing a config file that's specified on the
-// service's command line.  Status updates use CLI-based retrieval via
-// wgservice.exe /getconfig (JSON output).
+// Two services are used, selected by the obfuscation requirement:
+// - WireGuard-NT (kernel driver) for plain WireGuard.  Configuration occurs by
+//   writing a config file specified on the service's command line; status uses
+//   CLI-based retrieval via wgservice.exe /getconfig (JSON output).
+// - AmneziaWG (amneziawg-go + Wintun) for obfuscated WireGuard, since
+//   WireGuard-NT cannot apply Amnezia parameters.  Status uses the WireGuard
+//   userspace IPC protocol over the service's named pipe.
 class WireguardServiceBackend : public WireguardBackend
 {
     Q_OBJECT
@@ -46,16 +50,24 @@ private:
 
     static void cleanFile(const Path &file, const QString &traceName);
 
-    static Async<void> asyncCleanup();
+    static Async<void> asyncCleanup(const wchar_t *serviceName);
 
 public:
     // Do cleanup of this method in case anything was left over from a crashed
-    // daemon (stops the PIA WG service if it is running).
+    // daemon (stops the PIA WG services if they are running).
     static void cleanup();
 
 public:
-    WireguardServiceBackend();
+    // amnezia selects the AmneziaWG service instead of WireGuard-NT.
+    explicit WireguardServiceBackend(bool amnezia);
     virtual ~WireguardServiceBackend() override;
+
+private:
+    // Path of the UAPI named pipe exposed by the AmneziaWG service.
+    static QString amneziaPipePath();
+
+    const wchar_t *serviceName() const;
+    Path serviceExecutable() const;
 
 public:
     virtual auto createInterface(wg_device &wgDev,
@@ -66,6 +78,9 @@ public:
     virtual Async<WgDevPtr> getStatus() override;
 
     virtual Async<void> shutdown() override;
+
+private:
+    bool _amnezia;
 };
 
 #endif
