@@ -22,7 +22,7 @@
 #include <kapps_net/src/win/win_appmonitor.h>
 #include <kapps_net/src/win/win_crypt.h>
 #include <kapps_core/src/win/win_wait.h>
-#include "tests/src/win/testprocess.h"
+#include "tests/src/win/fakeetw.h"
 #include <fwpmu.h>
 #include <TlHelp32.h>
 #include <wincrypt.h>
@@ -36,7 +36,9 @@ using kapps::net::AppIdKey;
 using kapps::net::AppIdSet;
 using kapps::net::WinAppMonitor;
 using kapps::net::WinSplitTunnelTracker;
+using wintest::FakeEtw;
 using wintest::ImportHook;
+using wintest::ProcessEvent;
 using wintest::TestProcess;
 
 namespace
@@ -102,6 +104,52 @@ namespace
         ImportHook _hook;
     };
 
+    // Replaces OpenProcess() so one process can't be opened
+    struct DenyOpen
+    {
+        explicit DenyOpen(DWORD pid)
+            : _hook{"OpenProcess", reinterpret_cast<void*>(&openProcess)}
+        {
+            deniedPid() = pid;
+        }
+        static std::atomic<DWORD> &deniedPid() {static std::atomic<DWORD> value; return value;}
+        static HANDLE WINAPI openProcess(DWORD access, BOOL inherit, DWORD pid)
+        {
+            if(pid == deniedPid())
+            {
+                ::SetLastError(ERROR_ACCESS_DENIED);
+                return nullptr;
+            }
+            static auto pReal = reinterpret_cast<decltype(&::OpenProcess)>(
+                ::GetProcAddress(::GetModuleHandleW(L"kernel32.dll"), "OpenProcess"));
+            return pReal(access, inherit, pid);
+        }
+
+        ImportHook _hook;
+    };
+
+    // Counts scans of the running processes
+    struct CountScans
+    {
+        CountScans() : _hook{"CreateToolhelp32Snapshot", reinterpret_cast<void*>(&snapshot)} {count() = 0;}
+        static std::atomic<int> &count() {static std::atomic<int> value; return value;}
+        static HANDLE WINAPI snapshot(DWORD flags, DWORD pid)
+        {
+            static auto pReal = reinterpret_cast<decltype(&::CreateToolhelp32Snapshot)>(
+                ::GetProcAddress(::GetModuleHandleW(L"kernel32.dll"), "CreateToolhelp32Snapshot"));
+            HANDLE result = pReal(flags, pid);
+            ++count();
+            return result;
+        }
+
+        ImportHook _hook;
+    };
+
+    bool canOpen(DWORD pid)
+    {
+        return bool(WinHandle{::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)});
+    }
+
     DWORD WINAPI failGetAppId(PCWSTR, FWP_BYTE_BLOB **)
     {
         return ERROR_FILE_NOT_FOUND;
@@ -125,6 +173,14 @@ namespace
             ::GetProcAddress(::GetModuleHandleW(L"crypt32.dll"), "CertFreeCertificateContext"));
         ++certsFreed;
         return pReal(pContext);
+    }
+
+    std::atomic<int> wmiFailures;
+    HRESULT WINAPI failProxyBlanket(IUnknown *, DWORD, DWORD, OLECHAR *, DWORD, DWORD,
+                                    RPC_AUTH_IDENTITY_HANDLE, DWORD)
+    {
+        ++wmiFailures;
+        return E_FAIL;
     }
 }
 
@@ -406,6 +462,281 @@ private slots:
             created(tracker, unrelated, parent);
         }
         QVERIFY(log.contains(L"Can't get app ID"));
+        QVERIFY(!log.contains(L"unrelated.exe"));
+        QVERIFY(!log.contains(L"helper.exe"));
+    }
+
+    // The process trace reports processes that have exited already
+    void traceFindsHelperOfExitedLauncher()
+    {
+        FakeEtw etw;
+        CountScans scans;
+        WinAppMonitor monitor;
+        monitor.setSplitTunnelRules({}, {_launcher});
+        QTRY_VERIFY(scans.count() == 1);
+        TestProcess launcher{_launcher}, helper{_helper, &launcher};
+        ProcessEvent launcherStart{launcher}, launcherExit{launcher, false};
+        ProcessEvent helperExit{helper, false};
+        launcher.end();
+        QVERIFY(etw.deliver(launcherStart));
+        QVERIFY(etw.deliver({helper}));
+        QVERIFY(etw.deliver(launcherExit));
+        QVERIFY(contains(monitor.getVpnOnlyAppIds(), _helper));
+        helper.end();
+        QVERIFY(etw.deliver(helperExit));
+        QVERIFY(!contains(monitor.getVpnOnlyAppIds(), _helper));
+    }
+
+    // Losing events can't affect other events that are still waiting
+    void helperIsFoundAfterLostEvents_data()
+    {
+        QTest::addColumn<bool>("exited");
+        QTest::newRow("parent exited") << true;
+        QTest::newRow("parent can't be opened") << false;
+    }
+    void helperIsFoundAfterLostEvents()
+    {
+        QFETCH(bool, exited);
+        const std::wstring middle{_apps.create(L"middle.exe")};
+        const std::wstring second{_apps.create(L"second.exe")};
+        FakeEtw etw;
+        CountScans scans;
+        WinAppMonitor monitor;
+        monitor.setSplitTunnelRules({}, {_launcher});
+        QTRY_VERIFY(scans.count() == 1);
+        TestProcess launcher{_launcher}, parent{middle, &launcher};
+        TestProcess secondParent{second, &parent}, helper{_helper, &secondParent};
+        DenyOpen deny{parent.pid()};
+        ProcessEvent parentStart{parent}, secondStart{secondParent};
+        if(exited)
+            parent.end();
+        secondParent.end(); // The scan can't find the helper without this process
+        QVERIFY(etw.deliver({launcher}));
+        QVERIFY(etw.deliver(parentStart));
+        QVERIFY(contains(monitor.getVpnOnlyAppIds(), middle));
+        ++etw._lost;
+        QTRY_VERIFY(scans.count() > 1);
+        // Handled when the scan has finished
+        QVERIFY(etw.deliver(secondStart));
+        QVERIFY(etw.deliver({helper}));
+        QVERIFY(contains(monitor.getVpnOnlyAppIds(), _helper));
+    }
+
+    // If events were lost, a program can't be listed forever
+    void exitedProgramsAreRemovedAfterLostEvents_data()
+    {
+        QTest::addColumn<bool>("startDelayed");
+        QTest::newRow("start handled before the scan") << false;
+        QTest::newRow("start handled after the scan") << true;
+    }
+    void exitedProgramsAreRemovedAfterLostEvents()
+    {
+        QFETCH(bool, startDelayed);
+        const std::wstring middle{_apps.create(L"middle.exe")};
+        FakeEtw etw;
+        CountScans scans;
+        WinAppMonitor monitor;
+        monitor.setSplitTunnelRules({}, {_launcher});
+        QTRY_VERIFY(scans.count() == 1);
+        TestProcess launcher{_launcher}, parent{middle, &launcher}, helper{_helper, &launcher};
+        ProcessEvent parentStart{parent};
+        const DWORD parentPid{parent.pid()};
+        parent.end();
+        QVERIFY(etw.deliver({launcher}));
+        if(!startDelayed)
+            QVERIFY(etw.deliver(parentStart));
+        QVERIFY(etw.deliver({helper}));
+        // Both exit events are lost
+        helper.end();
+        ++etw._lost;
+        QTRY_VERIFY(scans.count() > 1);
+        if(startDelayed)
+        {
+            // The monitor can't open it, so it can't find out when it exited
+            QTRY_VERIFY(!canOpen(parentPid));
+            QVERIFY(etw.deliver(parentStart));
+            QVERIFY(contains(monitor.getVpnOnlyAppIds(), middle));
+        }
+        // They're removed when processes start after the scan
+        QVERIFY(QTest::qWaitFor([&]
+        {
+            TestProcess later{_unrelated};
+            const bool delivered{etw.deliver({later})};
+            const AppIdSet appIds{monitor.getVpnOnlyAppIds()};
+            return delivered && !contains(appIds, middle) && !contains(appIds, _helper);
+        }, 20000));
+    }
+
+    // A helper is remembered if split tunnel is turned off and on
+    void traceKeepsHelperWhenRulesReturn()
+    {
+        FakeEtw etw;
+        CountScans scans;
+        WinAppMonitor monitor;
+        monitor.setSplitTunnelRules({}, {_launcher});
+        QTRY_VERIFY(scans.count() == 1);
+        TestProcess launcher{_launcher}, helper{_helper, &launcher};
+        ProcessEvent launcherExit{launcher, false}, helperExit{helper, false};
+        QVERIFY(etw.deliver({launcher}));
+        QVERIFY(etw.deliver({helper}));
+        launcher.end();
+        QVERIFY(etw.deliver(launcherExit));
+        for(int i=0; i<2; ++i)
+        {
+            monitor.setSplitTunnelRules({}, {});
+            QTRY_VERIFY(!etw.active());
+            QVERIFY(monitor.getVpnOnlyAppIds().empty());
+            monitor.setSplitTunnelRules({}, {_launcher});
+            QVERIFY(contains(monitor.getVpnOnlyAppIds(), _helper));
+            QTRY_COMPARE(scans.count().load(), i+2);
+        }
+        helper.end();
+        QVERIFY(etw.deliver(helperExit));
+        QVERIFY(!contains(monitor.getVpnOnlyAppIds(), _helper));
+    }
+
+    // If the process trace stops working, WMI is used instead
+    void monitorFallsBackToWmi_data()
+    {
+        QTest::addColumn<bool>("decode");
+        QTest::newRow("session can't be restarted") << false;
+        QTest::newRow("events can't be decoded") << true;
+    }
+    void monitorFallsBackToWmi()
+    {
+        QFETCH(bool, decode);
+        FakeEtw etw;
+        CountScans scans;
+        WinAppMonitor monitor;
+        monitor.setSplitTunnelRules({}, {_launcher});
+        QTRY_VERIFY(scans.count() == 1);
+        TestProcess launcher{_launcher};
+        if(decode)
+        {
+            etw._failDecode = true;
+            etw.send(std::vector<ProcessEvent>(5, {launcher}));
+        }
+        else
+        {
+            etw._failStart = true;
+            etw.endSession();
+        }
+        // Nothing else reports these
+        QTRY_VERIFY_WITH_TIMEOUT(contains(monitor.getVpnOnlyAppIds(), _launcher) &&
+                                 scans.count() > 1, 20000);
+        TestProcess helper{_helper, &launcher};
+        QTRY_VERIFY_WITH_TIMEOUT(contains(monitor.getVpnOnlyAppIds(), _helper), 20000);
+        helper.end();
+        QTRY_VERIFY(!contains(monitor.getVpnOnlyAppIds(), _helper));
+        // The trace is tried again the next time
+        etw._failStart = etw._failDecode = false;
+        monitor.setSplitTunnelRules({}, {});
+        QVERIFY(!etw.active());
+        monitor.setSplitTunnelRules({}, {_launcher});
+        QTRY_VERIFY(etw.active());
+    }
+
+    // A program can exit while the trace isn't working.  It still has to be known
+    // when looking for the programs that it started.
+    void helperOfExitedProgramIsFoundAfterTraceFails()
+    {
+        const std::wstring middle{_apps.create(L"middle.exe")};
+        FakeEtw etw;
+        CountScans scans;
+        WinAppMonitor monitor;
+        monitor.setSplitTunnelRules({}, {_launcher});
+        QTRY_VERIFY(scans.count() == 1);
+        TestProcess launcher{_launcher}, parent{middle, &launcher};
+        QVERIFY(etw.deliver({launcher}));
+        QVERIFY(etw.deliver({parent}));
+        QVERIFY(contains(monitor.getVpnOnlyAppIds(), middle));
+        // Nothing reports these
+        TestProcess helper{_helper, &parent};
+        parent.end();
+        etw._failStart = true;
+        etw.endSession();
+        QTRY_VERIFY_WITH_TIMEOUT(contains(monitor.getVpnOnlyAppIds(), _helper), 20000);
+        QTRY_VERIFY(!contains(monitor.getVpnOnlyAppIds(), middle));
+    }
+
+    // If WMI doesn't work either, programs can be started while nothing is
+    // monitored
+    void helperIsFoundWhenMonitoringResumes()
+    {
+        FakeEtw etw;
+        CountScans scans;
+        WinAppMonitor monitor;
+        monitor.setSplitTunnelRules({}, {_launcher});
+        QTRY_VERIFY(scans.count() == 1);
+        wmiFailures = 0;
+        {
+            ImportHook failWmi{"CoSetProxyBlanket", reinterpret_cast<void*>(&failProxyBlanket)};
+            etw._failStart = true;
+            etw.endSession();
+            QTRY_VERIFY_WITH_TIMEOUT(wmiFailures > 0, 20000);
+        }
+        etw._failStart = false;
+        TestProcess launcher{_launcher}, helper{_helper, &launcher};
+        // Split tunnel stays on
+        monitor.setSplitTunnelRules({}, {_launcher, _unrelated});
+        QTRY_VERIFY(etw.active());
+        QTRY_VERIFY(contains(monitor.getVpnOnlyAppIds(), _helper));
+    }
+
+    // Process IDs are reused, and the scan can find a process before an old exit
+    // event for the same ID is handled
+    void oldExitEventIsIgnored()
+    {
+        FakeEtw etw;
+        CountScans scans;
+        WinAppMonitor monitor;
+        monitor.setSplitTunnelRules({}, {_launcher});
+        QTRY_VERIFY(scans.count() == 1);
+        TestProcess launcher{_launcher}, helper{_helper, &launcher};
+        ProcessEvent helperExit{helper, false}, oldExit{helper, false};
+        oldExit._createTime = launcher.createTime();
+        --oldExit._createTime.dwHighDateTime;
+        QVERIFY(etw.deliver({launcher}));
+        QVERIFY(etw.deliver({helper}));
+        QVERIFY(etw.deliver(oldExit));
+        QVERIFY(contains(monitor.getVpnOnlyAppIds(), _helper));
+        QVERIFY(etw.deliver(helperExit));
+        QVERIFY(!contains(monitor.getVpnOnlyAppIds(), _helper));
+    }
+
+    // The trace can be stopped before an exit event is handled
+    void exitedProcessIsNotRemembered()
+    {
+        WinSplitTunnelTracker tracker;
+        tracker.setExitEvents(true);
+        TestProcess launcher{_launcher}, self{_unrelated}, helper{_helper, &launcher};
+        tracker.setSplitTunnelRules({}, {_launcher});
+        created(tracker, launcher, self);
+        created(tracker, helper, launcher);
+        QVERIFY(contains(tracker.getVpnOnlyAppIds(), _helper));
+        helper.end();
+        QTest::qWait(200);  // Nothing is changed until the exit event
+        QVERIFY(contains(tracker.getVpnOnlyAppIds(), _helper));
+        tracker.setSplitTunnelRules({}, {});
+        tracker.setExitEvents(false);
+        tracker.setSplitTunnelRules({}, {_launcher});
+        QVERIFY(!contains(tracker.getVpnOnlyAppIds(), _helper));
+    }
+
+    void tracedProgramsAreNotLogged()
+    {
+        FakeEtw etw;
+        CountScans scans;
+        WinAppMonitor monitor;
+        LogCapture log;
+        monitor.setSplitTunnelRules({}, {_launcher});
+        QTRY_VERIFY(scans.count() == 1);
+        TestProcess parent{_helper}, unrelated{_unrelated, &parent};
+        ProcessEvent start{unrelated};
+        QVERIFY(etw.deliver({parent}));
+        QVERIFY(etw.deliver({unrelated}));
+        unrelated.end();
+        QVERIFY(etw.deliver(start));
         QVERIFY(!log.contains(L"unrelated.exe"));
         QVERIFY(!log.contains(L"helper.exe"));
     }

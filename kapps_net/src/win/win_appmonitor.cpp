@@ -34,6 +34,12 @@ namespace kapps { namespace net {
 
 // The threading model in WinAppMonitor is complex due to the different sources
 // of notifications used.
+// - Process creation and exit are normally both reported by WinProcessTrace, on
+//   its own threads.  These are in order, which matters for "launchers" that
+//   exit quickly: the launcher stays tracked until its exit event, and that
+//   always follows the start of its child processes.
+//
+// If WinProcessTrace isn't available:
 // - Process creation notifications are received via WMI on a WMI thread.
 // - Process terminate notifications are received on thread pool threads using
 //   RegisterWaitForSingleObject() on each process handle.
@@ -71,6 +77,13 @@ namespace
         return (static_cast<std::uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
     }
 
+    std::uint64_t currentTime()
+    {
+        FILETIME now;
+        ::GetSystemTimeAsFileTime(&now);
+        return fileTimeValue(now);
+    }
+
     WinHandle openProcess(DWORD pid)
     {
         return WinHandle{::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid)};
@@ -83,6 +96,18 @@ namespace
         if(!::GetProcessTimes(process.get(), &created, &ignored1, &ignored2, &ignored3))
             return 0;
         return fileTimeValue(created);
+    }
+
+    // Returns 0 if the process is still running, or if the time can't be read
+    std::uint64_t processExitTime(const WinHandle &process)
+    {
+        FILETIME exited, ignored1, ignored2, ignored3;
+        if(::WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT ||
+            !::GetProcessTimes(process.get(), &ignored1, &exited, &ignored2, &ignored3))
+        {
+            return 0;
+        }
+        return fileTimeValue(exited);
     }
 
     struct RunningProcess
@@ -192,7 +217,7 @@ private:
 };
 
 WinAppTracker::WinAppTracker(SplitType type, core::WorkThread &cleanupThread)
-    : _type{type}, _cleanupThread{cleanupThread}
+    : _type{type}, _cleanupThread{cleanupThread}, _exitEvents{false}
 {
 }
 
@@ -253,10 +278,14 @@ bool WinAppTracker::setSplitTunnelRules(const std::unordered_set<std::wstring> &
             {
                 auto itProcData = _procData.find(pid);
                 assert(itProcData != _procData.end());  // Class invariant
-                RemovedProcess &removed = _removedProcesses[pid];
-                cleanupProcess(removed._data);  // No effect if it was added now
-                removed._data = std::move(itProcData->second);
-                removed._pRuleAppId = itExistingApp->first;
+                // (There's no reason to remember a process that has exited.)
+                if(itProcData->second._procHandle)
+                {
+                    RemovedProcess &removed = _removedProcesses[pid];
+                    cleanupProcess(removed._data);  // No effect if it was added now
+                    removed._data = std::move(itProcData->second);
+                    removed._pRuleAppId = itExistingApp->first;
+                }
                 _procData.erase(itProcData);
             }
             itExistingApp = _apps.erase(itExistingApp);
@@ -341,6 +370,96 @@ bool WinAppTracker::setSplitTunnelRules(const std::unordered_set<std::wstring> &
     appIdsChanged();
 
     return needMonitor;
+}
+
+void WinAppTracker::setExitEvents(bool exitEvents)
+{
+    std::lock_guard<std::mutex> lock{_mutex};
+    _exitEvents = exitEvents;
+}
+
+void WinAppTracker::processExited(Pid_t pid, std::uint64_t createTime)
+{
+    // The PID can't be reused while we have a handle, so if that process is
+    // newer, this is an old event for a process that had the same PID.
+    auto isNewer = [createTime](const ProcessData &data)
+    {
+        return processCreateTime(data._procHandle) > createTime;
+    };
+
+    std::unique_lock<std::mutex> lock{_mutex};
+    auto itRemoved = _removedProcesses.find(pid);
+    if(itRemoved != _removedProcesses.end() && !isNewer(itRemoved->second._data))
+        removeRemembered(pid);
+    auto itProcData = _procData.find(pid);
+    if(itProcData == _procData.end() || isNewer(itProcData->second))
+        return; // Not one of ours
+
+    removeProcess(itProcData);
+    dumpNoLock();
+    lock.unlock();
+    appIdsChanged();
+}
+
+bool WinAppTracker::removeExited(std::uint64_t beforeTime)
+{
+    auto hasExited = [beforeTime](const WinHandle &handle)
+    {
+        const std::uint64_t exitTime{processExitTime(handle)};
+        return exitTime && exitTime < beforeTime;
+    };
+
+    std::unique_lock<std::mutex> lock{_mutex};
+    for(auto itRemoved = _removedProcesses.begin(); itRemoved != _removedProcesses.end(); )
+    {
+        auto itCheck = itRemoved++;
+        // (These always have a handle)
+        if(hasExited(itCheck->second._data._procHandle))
+            removeRemembered(itCheck->first);
+    }
+
+    bool removed{false}, uncertain{false};
+    for(auto itProcData = _procData.begin(); itProcData != _procData.end(); )
+    {
+        auto itCheck = itProcData++;
+        if(itCheck->second._procHandle)
+        {
+            if(!hasExited(itCheck->second._procHandle))
+                continue;
+        }
+        else if(beforeTime != UINT64_MAX)
+        {
+            // It might be running if we weren't allowed to open it
+            if(!openProcess(itCheck->first) && ::GetLastError() == ERROR_ACCESS_DENIED)
+                continue;
+            if(itCheck->second._addedTime >= beforeTime)
+            {
+                // We only know that it had exited by then
+                uncertain = true;
+                continue;
+            }
+        }
+        removeProcess(itCheck);
+        removed = true;
+    }
+    if(removed)
+    {
+        dumpNoLock();
+        lock.unlock();
+        appIdsChanged();
+    }
+    return uncertain;
+}
+
+void WinAppTracker::pidReused(Pid_t pid)
+{
+    std::unique_lock<std::mutex> lock{_mutex};
+    auto itProcData = _procData.find(pid);
+    if(itProcData == _procData.end() || itProcData->second._procHandle)
+        return;
+    removeProcess(itProcData);
+    lock.unlock();
+    appIdsChanged();
 }
 
 void WinAppTracker::checkMatchingProcess(WinHandle &procHandle,
@@ -543,8 +662,12 @@ void WinAppTracker::addSplitProcess(ExcludedApps_t::iterator itMatchingApp,
     itMatchingApp->second._runningProcesses.emplace(pid);
     ProcessData &data = _procData[pid];
     data._procHandle = std::move(procHandle);
-    data._pWaiter.reset(new core::WinSingleWait{data._procHandle.get(),
-        [this](HANDLE procHandle){onProcessExited(procHandle);}, true});
+    if(data._procHandle)
+    {
+        data._pWaiter.reset(new core::WinSingleWait{data._procHandle.get(),
+            [this](HANDLE procHandle){onProcessExited(procHandle);}, true});
+    }
+    data._addedTime = currentTime();
     data._pProcAppId = std::move(pAppId);
     data._excludedAppPos = itMatchingApp;
 }
@@ -588,7 +711,9 @@ auto WinAppTracker::isAppDescendant(Pid_t parentPid, const std::wstring &imgPath
     //
     // However, if the PID is found in _procData, then we _know_ it hasn't been
     // reused, because we have kept a handle open to that process since it was
-    // first observed.
+    // first observed.  (If it had already exited by then, we don't have a
+    // handle, but we receive its exit event before any event for another
+    // process with that PID.  If that was lost, see pidReused().)
     auto itProcData = _procData.find(parentPid);
     if(itProcData == _procData.end())
         return _apps.end(); // Not a descendant of anything we care about
@@ -629,23 +754,47 @@ void WinAppTracker::onProcessExited(HANDLE procHandle)
     std::unique_lock<std::mutex> lock{_mutex};
     Pid_t pid = ::GetProcessId(procHandle);
 
+    removeRemembered(pid);
+
+    // Exits have to be handled in order with other process events, so wait for
+    // the exit event if we receive those, see setExitEvents().
+    if(_exitEvents)
+        return;
+
     // If this PID isn't known, there's nothing to do.  This shouldn't happen
     // though, because the PID can't be reused until we close our process
     // handle, and we keep that handle open until the WinSingleWait is
     // destroyed, or until the process exit is processed here.
-    auto itRemoved = _removedProcesses.find(pid);
-    if(itRemoved != _removedProcesses.end())
-    {
-        cleanupProcess(itRemoved->second._data);
-        _removedProcesses.erase(itRemoved);
-    }
-
     auto itProcData = _procData.find(pid);
     if(itProcData == _procData.end())
     {
         KAPPS_CORE_INFO() << "Already removed PID" << pid;
         return;
     }
+
+    removeProcess(itProcData);
+
+    // App IDs have most likely changed.  It's possible they didn't if there is
+    // still a PID tracked with this same app ID, but again, let the firewall
+    // handle that.
+    dumpNoLock();
+    lock.unlock();
+    appIdsChanged();
+}
+
+void WinAppTracker::removeRemembered(Pid_t pid)
+{
+    auto itRemoved = _removedProcesses.find(pid);
+    if(itRemoved != _removedProcesses.end())
+    {
+        cleanupProcess(itRemoved->second._data);
+        _removedProcesses.erase(itRemoved);
+    }
+}
+
+void WinAppTracker::removeProcess(ProcDataMap::iterator itProcData)
+{
+    const Pid_t pid = itProcData->first;
 
     KAPPS_CORE_INFO() << "PID" << pid << "exited -" << _type << "app"
         << core::tracePointer(itProcData->second._pProcAppId) << "- group"
@@ -681,13 +830,6 @@ void WinAppTracker::onProcessExited(HANDLE procHandle)
     // is a copy of the handle owned by the process data.
     cleanupProcess(itProcData->second);
     _procData.erase(itProcData);
-
-    // App IDs have most likely changed.  It's possible they didn't if there is
-    // still a PID tracked with this same app ID, but again, let the firewall
-    // handle that.
-    dumpNoLock();
-    lock.unlock();
-    appIdsChanged();
 }
 
 WinSplitTunnelTracker::WinSplitTunnelTracker()
@@ -737,12 +879,16 @@ std::wstring WinSplitTunnelTracker::getProcImagePath(const WinHandle &procHandle
         return {};
     }
 
+    procImage.resize(len);
+    return getNtImagePath(procImage);
+}
+
+std::wstring WinSplitTunnelTracker::getNtImagePath(const std::wstring &ntPath) const
+{
     // We need a Win32 path to pass it through the API to get an app ID - just
     // prefix the NT path with "\\?\GLOBALROOT" so it'll be passed through to
     // the kernel.
-    procImage.resize(len);
-    procImage.insert(0, L"\\\\?\\GLOBALROOT");
-    return procImage;
+    return L"\\\\?\\GLOBALROOT" + ntPath;
 }
 
 std::shared_ptr<AppIdKey> WinSplitTunnelTracker::getProcAppId(const WinHandle &procHandle) const
@@ -776,11 +922,19 @@ bool WinSplitTunnelTracker::setSplitTunnelRules(const std::unordered_set<std::ws
 }
 
 void WinSplitTunnelTracker::processCreated(WinHandle procHandle, Pid_t pid,
-                                           WinHandle parentHandle, Pid_t parentPid)
+                                           WinHandle parentHandle, Pid_t parentPid,
+                                           const std::wstring &ntImagePath)
 {
     std::lock_guard<std::mutex> lock{_processCreatedMutex};
 
-    std::wstring imgPath{getProcImagePath(procHandle)};
+    _vpnOnly.pidReused(pid);
+    _excluded.pidReused(pid);
+
+    std::wstring imgPath;
+    if(procHandle || ntImagePath.empty())
+        imgPath = getProcImagePath(procHandle);
+    else
+        imgPath = getNtImagePath(ntImagePath);
     std::shared_ptr<AppIdKey> pAppId;
     if(!imgPath.empty())
     {
@@ -799,24 +953,27 @@ void WinSplitTunnelTracker::processCreated(WinHandle procHandle, Pid_t pid,
     // case a process matching one rule invokes another matching process of a
     // different rule type.
     //
-    // The app trackers take the process handle if it's matched, so we're done
-    // as soon as the process handle is taken.  (The WinAppTracker traces for
-    // this.)
+    // The app trackers take the app ID if it's matched, so we're done as soon as
+    // the app ID is taken.  (The WinAppTracker traces for this.)
     _vpnOnly.checkMatchingProcess(procHandle, pAppId, pid);
-    if(!procHandle)
+    if(!pAppId)
         return;
     _excluded.checkMatchingProcess(procHandle, pAppId, pid);
-    if(!procHandle)
+    if(!pAppId)
         return;
 
     // Check if the process is a descendant of a known parent process.  If one
     // of the trackers matches it this way, then we don't need to find the
     // parent's AppIdKey.
     _vpnOnly.checkMatchingChild(procHandle, pAppId, imgPath, pid, parentPid);
-    if(!procHandle)
+    if(!pAppId)
         return;
     _excluded.checkMatchingChild(procHandle, pAppId, imgPath, pid, parentPid);
-    if(!procHandle)
+    if(!pAppId)
+        return;
+
+    // If the parent can't be opened, there's nothing else to check.
+    if(!parentHandle)
         return;
 
     // As discussed in checkNewParent(), it's possible to observe a new child
@@ -834,10 +991,32 @@ void WinSplitTunnelTracker::processCreated(WinHandle procHandle, Pid_t pid,
     }
     _vpnOnly.checkNewParent(procHandle, pAppId, imgPath, pid, parentHandle,
                             pParentAppId, parentPid);
-    if(!procHandle || !parentHandle)
+    if(!pAppId || !pParentAppId)
         return;
     _excluded.checkNewParent(procHandle, pAppId, imgPath, pid, parentHandle,
                              pParentAppId, parentPid);
+}
+
+void WinSplitTunnelTracker::setExitEvents(bool exitEvents)
+{
+    _vpnOnly.setExitEvents(exitEvents);
+    _excluded.setExitEvents(exitEvents);
+    // Exits that haven't been handled yet won't be reported now
+    if(!exitEvents)
+        removeExited(UINT64_MAX);
+}
+
+void WinSplitTunnelTracker::processExited(Pid_t pid, std::uint64_t createTime)
+{
+    _vpnOnly.processExited(pid, createTime);
+    _excluded.processExited(pid, createTime);
+}
+
+bool WinSplitTunnelTracker::removeExited(std::uint64_t beforeTime)
+{
+    const bool vpnOnlyUncertain{_vpnOnly.removeExited(beforeTime)};
+    const bool excludedUncertain{_excluded.removeExited(beforeTime)};
+    return vpnOnlyUncertain || excludedUncertain;
 }
 
 void WinSplitTunnelTracker::dump() const
@@ -1172,8 +1351,8 @@ void WinAppMonitor::WbemEventSink::readNewProcess(IWbemClassObject &obj)
 }
 
 WinAppMonitor::WinAppMonitor()
-    : _monitorNeeded{false}, _activation{0}, _active{false},
-      _scannedActivation{0},
+    : _monitorNeeded{false}, _activation{0}, _pSource{"none"},
+      _removeExitedBefore{0}, _scannedActivation{0}, _traceId{0},
       _worker{[](core::Any){}}  // Only used with queueInvoke()
 {
     _tracker.appIdsChanged = [this]{appIdsChanged();};
@@ -1207,10 +1386,15 @@ void WinAppMonitor::updateMonitor()
     // If we weren't monitoring until now, apps could have been started in the
     // meantime.  Scan after activating, so a process created during the scan
     // isn't missed (it's fine if we see it twice).
-    if(activate() && _scannedActivation != activation &&
-        scanRunningProcesses(activation))
+    std::lock_guard<std::mutex> lock{_traceEventMutex};
+    if(activate() && _scannedActivation != activation)
     {
-        _scannedActivation = activation;
+        if(scanRunningProcesses(activation))
+            _scannedActivation = activation;
+        // The scan can find processes that have exited, if something else
+        // still has a handle to them.  If that was before the trace was
+        // started, we won't receive an exit event.
+        _removeExitedBefore = _pTrace ? currentTime() : 0;
     }
 }
 
@@ -1257,9 +1441,130 @@ bool WinAppMonitor::connectWmi()
 
 bool WinAppMonitor::activate()
 {
-    if(_pSink || _pSinkStubSink)
+    if(_pTrace || _pSink || _pSinkStubSink)
         return true; // Already active, skip trace
 
+    if(activateTrace())
+        return true;
+
+    KAPPS_CORE_WARNING() << "Can't trace processes, poll WMI instead";
+    return activateWmi();
+}
+
+bool WinAppMonitor::activateTrace()
+{
+    _tracker.setExitEvents(true);
+    WinProcessTrace::Callbacks callbacks;
+    callbacks._processStarted = [this](const WinProcessTrace::ProcessStart &process)
+    {
+        std::lock_guard<std::mutex> lock{_traceEventMutex};
+        traceProcessStarted(process);
+    };
+    callbacks._processExited = [this](DWORD pid, const FILETIME &createTime)
+    {
+        std::lock_guard<std::mutex> lock{_traceEventMutex};
+        _tracker.processExited(pid, fileTimeValue(createTime));
+    };
+    const unsigned traceId{++_traceId};
+    callbacks._eventsLost = [this, traceId]
+    {
+        _worker.queueInvoke([this, traceId]{traceEventsLost(traceId);});
+    };
+    callbacks._failed = [this, traceId]
+    {
+        _worker.queueInvoke([this, traceId]{traceFailed(traceId);});
+    };
+
+    std::unique_ptr<WinProcessTrace> pNewTrace{new WinProcessTrace{std::move(callbacks)}};
+    if(!pNewTrace->start())
+    {
+        _tracker.setExitEvents(false);
+        return false;
+    }
+    _pTrace = std::move(pNewTrace);
+    _pSource = "process trace";
+    return true;
+}
+
+void WinAppMonitor::traceProcessStarted(const WinProcessTrace::ProcessStart &process)
+{
+    KAPPS_CORE_INFO() << "Parent" << process._parentPid << "->" << process._pid;
+
+    // The process might have exited already, and the PID could even have been
+    // reused.  It's still important, since it could have started other
+    // processes; we'll receive those events next.
+    const std::uint64_t createTime{fileTimeValue(process._createTime)};
+    removeMissedExits(createTime);
+
+    WinHandle procHandle{openProcess(process._pid)};
+    if(processCreateTime(procHandle) != createTime)
+        procHandle = {};
+
+    // If the parent is newer, its PID was reused.
+    WinHandle parentHandle{openProcess(process._parentPid)};
+    if(processCreateTime(parentHandle) > createTime)
+        parentHandle = {};
+
+    _tracker.processCreated(std::move(procHandle), process._pid,
+                            std::move(parentHandle), process._parentPid,
+                            process._ntImagePath);
+}
+
+void WinAppMonitor::removeMissedExits(std::uint64_t eventTime)
+{
+    if(!_removeExitedBefore || eventTime <= _removeExitedBefore)
+        return;
+
+    // All earlier events have been handled, so if there are still processes
+    // that exited before that, their exit events were missed.
+    const bool checkAgain{_tracker.removeExited(_removeExitedBefore)};
+    _removeExitedBefore = checkAgain ? currentTime() : 0;
+}
+
+void WinAppMonitor::traceEventsLost(unsigned traceId)
+{
+    if(!_pTrace || traceId != _traceId)
+        return; // Stopped in the meantime
+
+    std::lock_guard<std::mutex> lock{_traceEventMutex};
+    scanRunningProcesses(_activation);
+    // Exit events could have been lost too.  Don't remove processes that have
+    // exited yet, start events for their child processes could be waiting.
+    // traceProcessStarted() does that when those have been handled.
+    _removeExitedBefore = currentTime();
+}
+
+void WinAppMonitor::traceFailed(unsigned traceId)
+{
+    if(!_pTrace || traceId != _traceId)
+        return; // Stopped in the meantime
+
+    KAPPS_CORE_WARNING() << "Process trace failed, poll WMI instead";
+    // The trace is tried again the next time the monitor is activated.
+    _pTrace.reset();
+    _pSource = "none";
+
+    std::lock_guard<std::mutex> lock{_traceEventMutex};
+    _removeExitedBefore = 0;
+    // If we can't monitor or scan now, scan the next time rules are changed
+    _scannedActivation = 0;
+    try
+    {
+        const unsigned activation{_activation};
+        if(_monitorNeeded && activateWmi() && scanRunningProcesses(activation))
+            _scannedActivation = activation;
+    }
+    catch(const std::exception &ex)
+    {
+        KAPPS_CORE_WARNING() << "Can't check running processes -" << ex.what();
+    }
+    // This removes processes that exited while the trace wasn't working, so the
+    // scan has to find their child processes first.
+    _tracker.setExitEvents(false);
+}
+
+bool WinAppMonitor::activateWmi()
+{
     if(!connectWmi())
     {
         KAPPS_CORE_WARNING() << "Can't activate monitor, couldn't connect to WMI";
@@ -1340,12 +1645,20 @@ bool WinAppMonitor::activate()
     KAPPS_CORE_INFO() << "Successfully activated monitor";
     _pSink = std::move(pNewSink);
     _pSinkStubSink = std::move(pNewSinkStubSink);
-    _active = true;
+    _pSource = "WMI";
     return true;
 }
 
 void WinAppMonitor::deactivate()
 {
+    if(_pTrace)
+    {
+        KAPPS_CORE_INFO() << "Deactivating process trace";
+        _pTrace.reset();
+        _tracker.setExitEvents(false);
+        _pSource = "none";
+    }
+
     if(!_pSinkStubSink && !_pSink)
         return; // Skip trace
 
@@ -1358,7 +1671,7 @@ void WinAppMonitor::deactivate()
         _pSink->disconnect();
     _pSinkStubSink.reset();
     _pSink.reset();
-    _active = false;
+    _pSource = "none";
 }
 
 bool WinAppMonitor::scanRunningProcesses(unsigned activation)
@@ -1375,9 +1688,9 @@ bool WinAppMonitor::scanRunningProcesses(unsigned activation)
             return false;   // Interrupted
         // As in WbemEventSink::readNewProcess(), a parent that's newer than the
         // child is another process that reused the parent's PID.  If the parent
-        // has exited, there's no way to tell which app this process belongs to.
+        // can't be opened, the tracker might still know it.
         WinHandle parentHandle{openProcess(process._parentPid)};
-        if(parentHandle && processCreateTime(parentHandle) <= process._createTime)
+        if(processCreateTime(parentHandle) <= process._createTime)
         {
             _tracker.processCreated(std::move(process._handle), process._pid,
                                     std::move(parentHandle), process._parentPid);
@@ -1402,7 +1715,7 @@ void WinAppMonitor::setSplitTunnelRules(const std::unordered_set<std::wstring> &
 void WinAppMonitor::dump() const
 {
     KAPPS_CORE_INFO() << "Monitor needed:" << _monitorNeeded.load()
-        << "- active:" << _active.load();
+        << "- source:" << _pSource.load();
     _tracker.dump();
 }
 
