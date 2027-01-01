@@ -96,12 +96,17 @@ class UdpSocketApp
     STUN_SERVER = "stun.cloudflare.com"
     STUN_PORT = 3478
 
+    # Only look up the address once, before connecting.  Ruby keeps using the DNS
+    # servers from its first lookup, and those are blocked once PIA connects.
+    def self.server_ip
+        @server_ip ||= Resolv.getaddresses(STUN_SERVER).find { |ip| ip =~ Resolv::IPv4::Regex }
+    end
+
     def initialize
-        server = Resolv.getaddresses(STUN_SERVER).find { |ip| ip =~ Resolv::IPv4::Regex }
         script = <<~SCRIPT
             $udp = New-Object Net.Sockets.UdpClient 0
             $udp.Client.ReceiveTimeout = 200
-            $server = New-Object Net.IPEndPoint ([Net.IPAddress]::Parse('#{server}')), #{STUN_PORT}
+            $server = New-Object Net.IPEndPoint ([Net.IPAddress]::Parse('#{self.class.server_ip}')), #{STUN_PORT}
             # Binding request, with the magic cookie and a transaction ID
             [byte[]]$request = 0,1,0,0,0x21,0x12,0xA4,0x42,1,2,3,4,5,6,7,8,9,10,11,12
             while($true) {

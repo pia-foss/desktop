@@ -209,10 +209,8 @@ WinFirewall::WinFirewall(FirewallConfig config)
         KAPPS_CORE_ERROR() << "Unable to initialize WFP firewall";
         _firewall.reset();
     }
-    else
-    {
-        _firewall->removeAll();
-    }
+    // Any rules left by a daemon that didn't shut down cleanly stay in place for
+    // now, so apps are still protected.  applyRules() replaces them.
 }
 
 WinFirewall::~WinFirewall()
@@ -304,6 +302,11 @@ void WinFirewall::applyRules(const FirewallParams &params)
         return;
 
     FirewallTransaction tx(_firewall.get());
+
+    // Remove rules left by a previous daemon in the same transaction that adds
+    // the new ones, so there is no time without rules.
+    if(_removeExisting && !_firewall->removeAll())
+        KAPPS_CORE_WARNING() << "Failed to remove some existing firewall rules";
 
 #define deactivateFilter(filterVariable, removeCondition) \
     do { \
@@ -549,6 +552,7 @@ void WinFirewall::applyRules(const FirewallParams &params)
     _subnetBypass.updateRoutes(params);
 
     tx.commit();
+    _removeExisting = false;
 }
 
 void WinFirewall::updateAllBypassSubnetFilters(const FirewallParams &params)

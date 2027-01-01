@@ -230,8 +230,8 @@ namespace kapps { namespace net {
             void createBlockAppFilters(SplitAppFilterMap &apps,
                                const std::shared_ptr<const AppIdKey> &pAppId);
             // Create the rules for processes that the callout driver restricts to the VPN
-    void createRestrictedProcessFilters(bool redirect);
-    void reapplySplitTunnelFirewall(const SplitTunnelFirewallParams &params,
+            void createRestrictedProcessFilters(bool redirect);
+            void reapplySplitTunnelFirewall(const SplitTunnelFirewallParams &params,
                                     const AppIdSet &newExcludedApps,
                                     const AppIdSet &newVpnOnlyApps,
                                     const AppIdSet &newVpnOnlyResolvers);
@@ -240,6 +240,8 @@ namespace kapps { namespace net {
             const FirewallConfig _config{};
             kapps::net::SubnetBypass _subnetBypass;
             std::unique_ptr<FirewallEngine> _firewall{};
+            // Whether rules from a previous daemon might still be present
+            bool _removeExisting{true};
 
             // App IDs for resolver executables, needed to bind these programs
             // to the VPN when the default behavior is to bypass
