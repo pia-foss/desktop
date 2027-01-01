@@ -123,9 +123,6 @@ private:
     std::map<std::wstring, UINT32> _vpnOnlyRules;
     UINT64 _generation;
     bool _supported, _active;
-    // Signers of the "VPN only" executables that were needed so far.  Only used
-    // by undecided().
-    std::map<std::wstring, std::set<std::wstring>> _appSigners;
     // Destroyed first, since it can call undecided()
     const std::unique_ptr<CalloutDevice> _pDevice;
 };

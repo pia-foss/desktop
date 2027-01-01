@@ -244,6 +244,19 @@ private slots:
         QCOMPARE(in.weight.uint8, UINT8{15});
     }
 
+    void incomingIpv6IsBlocked()
+    {
+        AppOutsideTunnelFilter<FWP_DIRECTION_INBOUND, FWP_IP_VERSION_V6> in{_app, TunnelLuid, 15};
+        QVERIFY(in.layerKey == FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6);
+        QCOMPARE(in.action.type, FWP_ACTION_TYPE{FWP_ACTION_BLOCK});
+        QVERIFY(applies(in, _app, OtherLuid, "2606:4700:4700::1111"));
+        QVERIFY(!applies(in, _app, TunnelLuid, "2606:4700:4700::1111"));
+        QVERIFY(!applies(in, _otherApp, OtherLuid, "2606:4700:4700::1111"));
+        QVERIFY(!applies(in, _app, OtherLuid, "::1"));
+        QVERIFY(!applies(in, _app, OtherLuid, "fe80::1"));
+        QVERIFY(!applies(in, _app, OtherLuid, "fd12::1"));
+    }
+
     // The rules have to be created again if the tunnel's interface changes
     void newTunnelInterfaceIsDetected()
     {

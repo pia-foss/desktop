@@ -50,6 +50,27 @@ std::wstring winGetSignerName(WinCertStore &certStore, WinCryptMsg &cryptMsg,
 
 std::set<std::wstring> winGetExecutableSigners(const std::wstring &path)
 {
+    std::set<std::wstring> signerSubjects;
+    winGetExecutableSigners(path, signerSubjects);
+    return signerSubjects;
+}
+
+bool winGetExecutableSigners(const std::wstring &path, std::set<std::wstring> &signerSubjects)
+{
+    signerSubjects.clear();
+
+    // CryptQueryObject() gives the same error if it can't open the file and if
+    // the file isn't signed
+    HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, 0, nullptr);
+    if(file == INVALID_HANDLE_VALUE)
+    {
+        KAPPS_CORE_WARNING() << "Failed to open" << path
+            << core::WinErrTracer{::GetLastError()};
+        return false;
+    }
+    WinHandle fileCloser{file};
     DWORD dwEncoding{0}, dwContentType{0}, dwFormatType{0};
     WinCertStore certStore;
     WinCryptMsg cryptMsg;
@@ -67,9 +88,10 @@ std::set<std::wstring> winGetExecutableSigners(const std::wstring &path)
                            cryptMsg.receive(),
                            nullptr))
     {
+        const DWORD error{::GetLastError()};
         KAPPS_CORE_WARNING() << "Failed to load signature information from" << path
-            << core::WinErrTracer{::GetLastError()};
-        return {};
+            << core::WinErrTracer{error};
+        return error == static_cast<DWORD>(CRYPT_E_NO_MATCH);   // Not signed
     }
 
     // Get the number of signers
@@ -81,11 +103,11 @@ std::set<std::wstring> winGetExecutableSigners(const std::wstring &path)
     {
         KAPPS_CORE_WARNING() << "Failed to load signer count for" << path
             << core::WinErrTracer{::GetLastError()};
-        return {};
+        return false;
     }
 
     KAPPS_CORE_INFO() << "Executable has" << signers << "signatures -" << path;
-    std::set<std::wstring> signerSubjects;
+    bool allRead{true};
     for(DWORD i=0; i<signers; ++i)
     {
         std::wstring signerSubject = winGetSignerName(certStore, cryptMsg, path, i);
@@ -94,9 +116,11 @@ std::set<std::wstring> winGetExecutableSigners(const std::wstring &path)
             KAPPS_CORE_INFO() << " -" << i << "-" << signerSubject;
             signerSubjects.insert(std::move(signerSubject));
         }
+        else
+            allRead = false;
     }
 
-    return signerSubjects;
+    return allRead;
 }
 
 std::wstring winGetSignerName(WinCertStore &certStore, WinCryptMsg &cryptMsg,

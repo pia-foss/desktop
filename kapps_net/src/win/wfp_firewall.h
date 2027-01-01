@@ -564,23 +564,23 @@ struct InternetRanges<FWP_IP_VERSION_V6>
     InternetRanges &operator=(const InternetRanges &) = delete;
 };
 
-// Block an app's IPv4 traffic with internet addresses, unless it uses the VPN
+// Block an app's traffic with internet addresses, unless it uses the VPN
 // tunnel's interface.  If tunnelLuid is 0 (not known), block it on all
 // interfaces.
 //
 // Like the callout driver, this leaves loopback, LAN, multicast and broadcast
 // addresses to the other rules - see checkConnectRedirect() in Driver.c in
 // desktop-wfp-callout.
-template<FWP_DIRECTION direction>
-struct AppOutsideTunnelFilter : public ConditionalFirewallFilter<0, FWP_ACTION_BLOCK, direction, FWP_IP_VERSION_V4>
+template<FWP_DIRECTION direction, FWP_IP_VERSION ipVersion = FWP_IP_VERSION_V4>
+struct AppOutsideTunnelFilter : public ConditionalFirewallFilter<0, FWP_ACTION_BLOCK, direction, ipVersion>
 {
 private:
     UINT64 _tunnelLuid;
-    InternetRanges<FWP_IP_VERSION_V4> _ranges;
+    InternetRanges<ipVersion> _ranges;
 
 public:
     AppOutsideTunnelFilter(const AppIdKey &appId, UINT64 tunnelLuid, uint8_t weight)
-        : ConditionalFirewallFilter<0, FWP_ACTION_BLOCK, direction, FWP_IP_VERSION_V4>(weight),
+        : ConditionalFirewallFilter<0, FWP_ACTION_BLOCK, direction, ipVersion>(weight),
           _tunnelLuid{tunnelLuid}
     {
         assert(!appId.empty());

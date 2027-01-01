@@ -104,7 +104,10 @@ class UdpSocketApp
 
     def initialize
         script = <<~SCRIPT
-            $udp = New-Object Net.Sockets.UdpClient 0
+            # Windows can't use the VPN's IP address for a few seconds after connecting
+            while(!$udp) {
+                try { $udp = New-Object Net.Sockets.UdpClient 0 } catch { Start-Sleep -Milliseconds 100 }
+            }
             $udp.Client.ReceiveTimeout = 200
             $server = New-Object Net.IPEndPoint ([Net.IPAddress]::Parse('#{self.class.server_ip}')), #{STUN_PORT}
             # Binding request, with the magic cookie and a transaction ID

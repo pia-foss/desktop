@@ -94,6 +94,10 @@ namespace kapps { namespace net {
         // Filter to block IPv6 traffic from app, used for only-VPN apps in all
         // connection states
         WfpFilterObject blockAppIpv6;
+        // Filter to block incoming IPv6 connections from the internet, used for
+        // only-VPN apps in all connection states.  (blockAppIpv6 only affects
+        // outgoing connections.)
+        WfpFilterObject blockOutsideTunnelInIpv6;
         // Filter to invoke callout for app in bind layer.  Used to force UDP
         // sockets to particular interfaces.
         WfpFilterObject splitAppBind;

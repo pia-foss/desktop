@@ -628,6 +628,7 @@ void WinFirewall::removeSplitTunnelAppFilters(SplitAppFilterMap &apps,
         deactivateFilter(oldApp.second.blockOutsideTunnelOut, true);
         deactivateFilter(oldApp.second.blockOutsideTunnelIn, true);
         deactivateFilter(oldApp.second.blockAppIpv6, true);
+        deactivateFilter(oldApp.second.blockOutsideTunnelInIpv6, true);
     }
     apps.clear();
 }
@@ -696,6 +697,8 @@ void WinFirewall::createOnlyVPNAppFilters(SplitAppFilterMap &apps,
                        AppOutsideTunnelFilter<FWP_DIRECTION_OUTBOUND>{*pAppId, _lastSplitParams._tunnelLuid, 15});
         activateFilter(appFilters.blockOutsideTunnelIn, true,
                        AppOutsideTunnelFilter<FWP_DIRECTION_INBOUND>{*pAppId, _lastSplitParams._tunnelLuid, 15});
+        activateFilter(appFilters.blockOutsideTunnelInIpv6, true,
+                       AppOutsideTunnelFilter<FWP_DIRECTION_INBOUND, FWP_IP_VERSION_V6>{*pAppId, _lastSplitParams._tunnelLuid, 15});
         activateFilter(appFilters.splitAppBind, true,
                         SplitFilter<FWP_IP_VERSION_V4>{*pAppId,
                             _config.brandInfo.wfpCalloutBindV4,
@@ -746,6 +749,8 @@ void WinFirewall::createBlockAppFilters(SplitAppFilterMap &apps,
         // disconnected (unless the killswitch is set to Always).
         activateFilter(appFilters.blockAppIpv6, true,
                        AppIdFilter<FWP_IP_VERSION_V6, FWP_ACTION_BLOCK>{*pAppId, 14});
+        activateFilter(appFilters.blockOutsideTunnelInIpv6, true,
+                       AppOutsideTunnelFilter<FWP_DIRECTION_INBOUND, FWP_IP_VERSION_V6>{*pAppId, 0, 15});
     }
 }
 

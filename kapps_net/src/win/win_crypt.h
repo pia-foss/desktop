@@ -27,5 +27,8 @@ namespace kapps { namespace net {
 // figure out if executables might belong to the same app - the executables are
 // already running, so there's no point in actually verifying the signatures.
 std::set<std::wstring> winGetExecutableSigners(const std::wstring &path);
+// Returns false if the signatures couldn't be read.  If the file isn't signed,
+// this returns true and 'signers' is empty.
+bool winGetExecutableSigners(const std::wstring &path, std::set<std::wstring> &signers);
 
 }}

@@ -343,6 +343,22 @@ private slots:
     }
 
     // Without an answer, the process can only use the VPN
+    // The app could have been updated since the last helper started
+    void currentSignerOfAppIsUsed()
+    {
+        Test test;
+        test.driver.signers = {{app, {}}, {helper, {L"Maker"}}};
+        test.driver.images[50] = helper;
+        test.control.connect();
+        test.control.setRules({}, {app});
+        test.startHelper(50, test.driver.generation);
+        test.driver.signers[app] = {L"Maker"};
+        test.startHelper(50, test.driver.generation);
+
+        QCOMPARE(test.driver.decisions.size(), std::size_t{2});
+        QCOMPARE(test.driver.decisions[1].decision, UINT32{PIA_DECISION_VPN_ONLY});
+    }
+
     void unknownProcessStaysRestricted()
     {
         Test test;

@@ -187,16 +187,7 @@ namespace
 
         bool getSigners(const std::wstring &path, std::set<std::wstring> &signers) override
         {
-            // winGetExecutableSigners() doesn't distinguish this from a file
-            // that isn't signed
-            HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                OPEN_EXISTING, 0, nullptr);
-            if(file == INVALID_HANDLE_VALUE)
-                return false;
-            WinHandle fileCloser{file};
-            signers = winGetExecutableSigners(path);
-            return true;
+            return winGetExecutableSigners(path, signers);
         }
     };
 }
@@ -358,15 +349,10 @@ bool CalloutControl::belongsToApp(const std::wstring &appExe,
     if(!_pProcessInfo->getImagePath(process.processId, process.createTime, path))
         return false;
 
-    auto itAppSigners = _appSigners.find(appExe);
-    if(itAppSigners == _appSigners.end())
-    {
-        std::set<std::wstring> signers;
-        if(!_pProcessInfo->getSigners(appExe, signers))
-            return false;
-        itAppSigners = _appSigners.emplace(appExe, std::move(signers)).first;
-    }
-    const auto &appSigners = itAppSigners->second;
+    // Read this each time, the app could have been updated
+    std::set<std::wstring> appSigners;
+    if(!_pProcessInfo->getSigners(appExe, appSigners))
+        return false;
 
     belongs = false;
     if(appSigners.empty())

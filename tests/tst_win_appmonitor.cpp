@@ -325,6 +325,21 @@ private slots:
         QVERIFY(listed(tracker.getVpnOnlyProcesses(), launcher, _launcher));
     }
 
+    // A held "Only VPN" rule and a new "Bypass VPN" rule can refer to the same
+    // app with different paths
+    void appWithBothRulesIsVpnOnly()
+    {
+        WinSplitTunnelTracker tracker;
+        std::wstring otherPath{L"\\\\?\\" + _launcher};
+        tracker.setSplitTunnelRules({otherPath, _unrelated}, {_launcher});
+        QVERIFY(contains(tracker.getVpnOnlyAppIds(), _launcher));
+        QVERIFY(!contains(tracker.getExcludedAppIds(), _launcher));
+        QVERIFY(contains(tracker.getExcludedAppIds(), _unrelated));
+
+        tracker.setSplitTunnelRules({otherPath, _unrelated}, {});
+        QVERIFY(contains(tracker.getExcludedAppIds(), _launcher));
+    }
+
     void vpnOnlyProcessesAreListedWhenRulesReturn()
     {
         WinSplitTunnelTracker tracker;
@@ -880,6 +895,19 @@ private slots:
         QVERIFY(!kapps::net::winGetExecutableSigners(_launcher).empty());
         QVERIFY(certsFound > 0);
         QCOMPARE(certsFreed.load(), certsFound.load());
+    }
+
+    void unreadableSignatureIsNotUnsigned()
+    {
+        std::set<std::wstring> signers;
+        QVERIFY(kapps::net::winGetExecutableSigners(_launcher, signers));
+        QVERIFY(!signers.empty());
+        // This test isn't signed
+        wchar_t self[MAX_PATH]{};
+        ::GetModuleFileNameW(nullptr, self, MAX_PATH);
+        QVERIFY(kapps::net::winGetExecutableSigners(self, signers));
+        QVERIFY(signers.empty());
+        QVERIFY(!kapps::net::winGetExecutableSigners(_launcher + L".missing", signers));
     }
 };
 

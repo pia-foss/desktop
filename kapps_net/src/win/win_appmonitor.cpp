@@ -931,7 +931,11 @@ std::shared_ptr<AppIdKey> WinSplitTunnelTracker::getProcAppId(const WinHandle &p
 
 AppIdSet WinSplitTunnelTracker::getExcludedAppIds() const
 {
-    return _excluded.getAppIds();
+    // If an app has both rules (possibly with different paths), "VPN only" wins
+    AppIdSet excluded{_excluded.getAppIds()};
+    for(const auto &pAppId : _vpnOnly.getAppIds())
+        excluded.erase(pAppId);
+    return excluded;
 }
 
 AppIdSet WinSplitTunnelTracker::getVpnOnlyAppIds() const
