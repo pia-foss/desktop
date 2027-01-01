@@ -35,6 +35,7 @@
 using kapps::net::AppIdKey;
 using kapps::net::AppIdSet;
 using kapps::net::WinAppMonitor;
+using kapps::net::CalloutControl;
 using kapps::net::WinSplitTunnelTracker;
 using wintest::FakeEtw;
 using wintest::ImportHook;
@@ -48,6 +49,20 @@ namespace
         AppIdKey expected{path};
         return std::any_of(ids.begin(), ids.end(),
             [&](const auto &pAppId){return pAppId && *pAppId == expected;});
+    }
+
+    // Whether a process is listed (once) with this rule
+    bool listed(const std::vector<CalloutControl::Process> &processes,
+                const TestProcess &process, const std::wstring &ruleExe)
+    {
+        const FILETIME created = process.createTime();
+        const UINT64 createTime{(static_cast<UINT64>(created.dwHighDateTime) << 32) |
+                                created.dwLowDateTime};
+        return std::count_if(processes.begin(), processes.end(), [&](const auto &listed)
+            {
+                return listed.pid == process.pid() && listed.createTime == createTime &&
+                    listed.ruleExe == ruleExe;
+            }) == 1;
     }
 
     void created(WinSplitTunnelTracker &tracker, const TestProcess &process,
@@ -285,6 +300,114 @@ private slots:
         QVERIFY(contains(tracker.getVpnOnlyAppIds(), _launcher));
         QVERIFY(!contains(tracker.getVpnOnlyAppIds(), _helper));
         QVERIFY(!contains(tracker.getVpnOnlyAppIds(), _unrelated));
+    }
+
+    // The callout driver has to be told about processes that it didn't see start
+    void vpnOnlyProcessesAreListed()
+    {
+        WinSplitTunnelTracker tracker;
+        TestProcess launcher{_launcher}, self{_unrelated}, helper{_helper, &launcher};
+        TestProcess excluded{_unrelated};
+        tracker.setSplitTunnelRules({_unrelated}, {_launcher});
+        QVERIFY(tracker.getVpnOnlyProcesses().empty());
+        created(tracker, launcher, self);
+        created(tracker, helper, launcher);
+        created(tracker, excluded, launcher);
+
+        auto processes = tracker.getVpnOnlyProcesses();
+        QCOMPARE(processes.size(), std::size_t{2});
+        QVERIFY(listed(processes, launcher, _launcher));
+        QVERIFY(listed(processes, helper, _launcher));
+
+        // Only the ones that are running
+        helper.end();
+        QTRY_COMPARE(tracker.getVpnOnlyProcesses().size(), std::size_t{1});
+        QVERIFY(listed(tracker.getVpnOnlyProcesses(), launcher, _launcher));
+    }
+
+    void vpnOnlyProcessesAreListedWhenRulesReturn()
+    {
+        WinSplitTunnelTracker tracker;
+        TestProcess launcher{_launcher}, self{_unrelated}, helper{_helper, &launcher};
+        tracker.setSplitTunnelRules({}, {_launcher});
+        created(tracker, launcher, self);
+        created(tracker, helper, launcher);
+        launcher.end();
+        tracker.setSplitTunnelRules({}, {});
+        QVERIFY(tracker.getVpnOnlyProcesses().empty());
+
+        tracker.setSplitTunnelRules({}, {_launcher});
+        QVERIFY(listed(tracker.getVpnOnlyProcesses(), helper, _launcher));
+    }
+
+    void addedVpnOnlyProcessesAreReported()
+    {
+        WinSplitTunnelTracker tracker;
+        std::vector<CalloutControl::Process> added;
+        tracker.vpnOnlyProcessAdded = [&](const auto &process){added.push_back(process);};
+        TestProcess launcher{_launcher}, self{_unrelated}, helper{_helper, &launcher};
+        TestProcess excluded{_unrelated};
+        tracker.setSplitTunnelRules({_unrelated}, {_launcher});
+        created(tracker, launcher, self);
+        QCOMPARE(added.size(), std::size_t{1});
+        QVERIFY(listed(added, launcher, _launcher));
+        created(tracker, helper, launcher);
+        created(tracker, excluded, launcher);
+        QCOMPARE(added.size(), std::size_t{2});
+        QVERIFY(listed(added, helper, _launcher));
+    }
+
+    // The launcher is only found as the helper's parent
+    void lateParentIsReported()
+    {
+        WinSplitTunnelTracker tracker;
+        std::vector<CalloutControl::Process> added;
+        tracker.vpnOnlyProcessAdded = [&](const auto &process){added.push_back(process);};
+        TestProcess launcher{_launcher}, other{_unrelated, &launcher};
+        tracker.setSplitTunnelRules({}, {_launcher});
+        created(tracker, other, launcher);
+        // The launcher is found first, which makes the other process its helper
+        // (they have the same signer)
+        QCOMPARE(added.size(), std::size_t{2});
+        QCOMPARE(added[0].pid, launcher.pid());
+        QVERIFY(listed(added, launcher, _launcher));
+        QVERIFY(listed(added, other, _launcher));
+    }
+
+    // Found by checking the running processes
+    void monitorReportsVpnOnlyProcesses()
+    {
+        FakeEtw etw;
+        TestProcess launcher{_launcher}, helper{_helper, &launcher};
+        WinAppMonitor monitor;
+        std::mutex mutex;
+        std::vector<CalloutControl::Process> added;
+        monitor.vpnOnlyProcessAdded = [&](const auto &process)
+        {
+            std::lock_guard<std::mutex> lock{mutex};
+            added.push_back(process);
+        };
+        monitor.setSplitTunnelRules({}, {_launcher});
+        const auto reported = [&](const TestProcess &process)
+        {
+            std::lock_guard<std::mutex> lock{mutex};
+            return listed(added, process, _launcher);
+        };
+        QTRY_VERIFY(reported(launcher));
+        QTRY_VERIFY(reported(helper));
+    }
+
+    // The same app can have another path, the listed one has to be in the rules
+    void listedProcessHasCurrentRule()
+    {
+        WinSplitTunnelTracker tracker;
+        TestProcess launcher{_launcher}, self{_unrelated};
+        tracker.setSplitTunnelRules({}, {_launcher});
+        created(tracker, launcher, self);
+
+        const std::wstring otherPath{L"\\\\?\\" + _launcher};
+        tracker.setSplitTunnelRules({}, {otherPath});
+        QVERIFY(listed(tracker.getVpnOnlyProcesses(), launcher, otherPath));
     }
 
     // WinSingleWait can't be destroyed while its callback is still using it

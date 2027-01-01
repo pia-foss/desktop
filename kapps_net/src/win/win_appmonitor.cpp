@@ -247,6 +247,23 @@ AppIdSet WinAppTracker::getAppIds() const
     return ids;
 }
 
+std::vector<CalloutControl::Process> WinAppTracker::getProcesses() const
+{
+    std::lock_guard<std::mutex> lock{_mutex};
+    std::vector<CalloutControl::Process> processes;
+    processes.reserve(_procData.size());
+    for(const auto &proc : _procData)
+    {
+        // If there's no handle, it has exited
+        if(proc.second._procHandle)
+        {
+            processes.push_back({proc.first, processCreateTime(proc.second._procHandle),
+                                 proc.second._excludedAppPos->second._targetPath});
+        }
+    }
+    return processes;
+}
+
 bool WinAppTracker::setSplitTunnelRules(const std::unordered_set<std::wstring> &executables)
 {
     std::unique_lock<std::mutex> lock{_mutex};
@@ -292,7 +309,9 @@ bool WinAppTracker::setSplitTunnelRules(const std::unordered_set<std::wstring> &
         }
         else
         {
-            // Yes - it's not being added, just keep it.
+            // Yes - it's not being added, just keep it.  The rule could have
+            // another path for the same app now.
+            itExistingApp->second._targetPath = std::move(itAddedApp->second._targetPath);
             addedApps.erase(itAddedApp);
             ++itExistingApp;
         }
@@ -670,6 +689,11 @@ void WinAppTracker::addSplitProcess(ExcludedApps_t::iterator itMatchingApp,
     data._addedTime = currentTime();
     data._pProcAppId = std::move(pAppId);
     data._excludedAppPos = itMatchingApp;
+    if(data._procHandle)
+    {
+        processAdded(CalloutControl::Process{pid, processCreateTime(data._procHandle),
+                                             itMatchingApp->second._targetPath});
+    }
 }
 
 
@@ -838,6 +862,8 @@ WinSplitTunnelTracker::WinSplitTunnelTracker()
       _excluded{WinAppTracker::SplitType::Excluded, _cleanupThread}
 {
     _vpnOnly.appIdsChanged = [this]{appIdsChanged();};
+    _vpnOnly.processAdded = [this](const CalloutControl::Process &process)
+        {vpnOnlyProcessAdded(process);};
     _excluded.appIdsChanged = [this]{appIdsChanged();};
 }
 
@@ -911,6 +937,11 @@ AppIdSet WinSplitTunnelTracker::getExcludedAppIds() const
 AppIdSet WinSplitTunnelTracker::getVpnOnlyAppIds() const
 {
     return _vpnOnly.getAppIds();
+}
+
+std::vector<CalloutControl::Process> WinSplitTunnelTracker::getVpnOnlyProcesses() const
+{
+    return _vpnOnly.getProcesses();
 }
 
 bool WinSplitTunnelTracker::setSplitTunnelRules(const std::unordered_set<std::wstring> &excludedExes,
@@ -1356,6 +1387,8 @@ WinAppMonitor::WinAppMonitor()
       _worker{[](core::Any){}}  // Only used with queueInvoke()
 {
     _tracker.appIdsChanged = [this]{appIdsChanged();};
+    _tracker.vpnOnlyProcessAdded = [this](const CalloutControl::Process &process)
+        {vpnOnlyProcessAdded(process);};
     _worker.queueInvoke([this]{_pComInit.reset(new WinComInit{});});
 }
 

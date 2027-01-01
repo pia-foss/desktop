@@ -17,6 +17,7 @@
 // <https://www.gnu.org/licenses/>.
 
 #pragma once
+#include "win_calloutcontrol.h"
 #include "win_firewall.h"
 #include "win_processtrace.h"
 #include <kapps_core/src/win/win_com.h>
@@ -122,6 +123,9 @@ public:
     // Get all the current known app IDs for this rule type.
     AppIdSet getAppIds() const;
 
+    // Get the processes that are being tracked, with the rule for each one.
+    std::vector<CalloutControl::Process> getProcesses() const;
+
     // Set the current split tunnel rules.  Returns true if we need to monitor
     // for process creation (returns false if there is no way processCreated()
     // would ever match a process, which allows WinAppMonitor to shut down the
@@ -209,6 +213,10 @@ private:
 public:
     // Signal indicating that app IDs in the tracker have changed.
     core::ThreadSignal<> appIdsChanged;
+    // A process is being tracked now.  (This isn't signaled for processes that
+    // are tracked again by setSplitTunnelRules().)  _mutex is locked, so don't
+    // call the tracker from this signal.
+    core::ThreadSignal<const CalloutControl::Process &> processAdded;
 
 private:
     const SplitType _type;
@@ -254,6 +262,9 @@ public:
     AppIdSet getExcludedAppIds() const;
     AppIdSet getVpnOnlyAppIds() const;
 
+    // Get the processes that are known to belong to "VPN only" apps.
+    std::vector<CalloutControl::Process> getVpnOnlyProcesses() const;
+
     // Set the current split tunnel rules.  Returns true if we need to monitor
     // for process creation (if any rule type returned true).
     bool setSplitTunnelRules(const std::unordered_set<std::wstring> &excludedExes,
@@ -279,6 +290,8 @@ public:
 public:
     // The set of app IDs has changed.
     core::ThreadSignal<> appIdsChanged;
+    // See WinAppTracker::processAdded
+    core::ThreadSignal<const CalloutControl::Process &> vpnOnlyProcessAdded;
 
 private:
     // Serializes processCreated(), which checks each tracker in several steps
@@ -350,6 +363,10 @@ public:
     // Get the current excluded app IDs; see WinAppTracker.
     AppIdSet getExcludedAppIds() const {return _tracker.getExcludedAppIds();}
     AppIdSet getVpnOnlyAppIds() const {return _tracker.getVpnOnlyAppIds();}
+    // Get the "VPN only" processes that are known now, for CalloutControl.
+    // vpnOnlyProcessAdded is signaled for each one that's found later.
+    std::vector<CalloutControl::Process> getVpnOnlyProcesses() const
+        {return _tracker.getVpnOnlyProcesses();}
 
     // Set the current split tunnel rules.  Processes that are already running
     // are found asynchronously; appIdsChanged is signaled if there are any.
@@ -368,6 +385,11 @@ public:
     // thread (during setSplitTunnelRules).  The connected function should
     // typically just queue a notification to the product's thread.
     core::ThreadSignal<> appIdsChanged;
+
+    // A process belonging to a "VPN only" app was found, other than during
+    // setSplitTunnelRules() - get those with getVpnOnlyProcesses().  This is
+    // also invoked from different threads, and must not call WinAppMonitor.
+    core::ThreadSignal<const CalloutControl::Process &> vpnOnlyProcessAdded;
 
 private:
     WinSplitTunnelTracker _tracker;
