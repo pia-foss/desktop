@@ -77,6 +77,35 @@ describe "Split tunnel" do
                 bypass_vpn_result = Retriable.run(attempts: 5, delay: 1, expect: proc {|result| result != vpn_ip}) { SplitTunnel.check_ip(@bypass_vpn_query) }
                 expect(bypass_vpn_result).not_to eq(vpn_ip)
             end
+            it "When split tunnel is turned off and on while connected", :aggregate_failures do
+                skip("Skipping until linux CI issues are fixed for arm VMs") if SystemUtil.linux? && SystemUtil.arch == :arm64
+                SplitTunnel.setup_split_tunnel_default_route(defaultTunnelAction)
+                SplitTunnel.set_app_split_tunnel_rule(@os)
+                # Disconnect and reconnect if VPNIP is returning local IP
+                # Workaround for a bug on linux, to be removed and replaced with   
+                # standard connect once the linux bug has been fixed.
+                Retriable.run(attempts: 3, delay: 0.2, expect: true) { 
+                    PiaCtl.disconnect 
+                    PiaCtl.connect 
+                    PiaCtl.get("pubip") != PiaCtl.get_vpn_ip
+                }
+                vpn_ip = PiaCtl.get_vpn_ip
+
+                # The rules are still in the settings while split tunnel is off, but they don't apply
+                PiaCtl.set_unstable("splitTunnelEnabled", false)
+                # If the VPN didn't have the default route, it only gets it after reconnecting
+                if defaultTunnelAction == :useVpn
+                    bypass_vpn_result = Retriable.run(attempts: 5, delay: 1, expect: vpn_ip) { SplitTunnel.check_ip(@bypass_vpn_query) }
+                    expect(bypass_vpn_result).to eq(vpn_ip)
+                end
+
+                # The rules apply again when it's turned back on
+                PiaCtl.set_unstable("splitTunnelEnabled", true)
+                bypass_vpn_result = Retriable.run(attempts: 5, delay: 1, expect: proc {|result| result != vpn_ip}) { SplitTunnel.check_ip(@bypass_vpn_query) }
+                expect(bypass_vpn_result).not_to eq(vpn_ip)
+                only_vpn_result = Retriable.run(attempts: 5, delay: 1, expect: vpn_ip) { SplitTunnel.check_ip(@only_vpn_query) }
+                expect(only_vpn_result).to eq(vpn_ip)
+            end
             it "When disconnected from VPN", :aggregate_failures do
                 SplitTunnel.setup_split_tunnel_default_route(defaultTunnelAction)
                 SplitTunnel.set_app_split_tunnel_rule(@os)

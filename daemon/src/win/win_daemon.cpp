@@ -219,6 +219,8 @@ WinDaemon::WinDaemon(QObject* parent)
     connect(&_settings, &DaemonSettings::splitTunnelEnabledChanged, this, [this]()
     {
         _wfpCalloutMonitor.doManualCheck();
+        // The app monitor only runs while split tunnel is enabled
+        updateSplitTunnelRules();
     });
 
     // Split tunnel support errors are platform-dependent, nothing else adds
@@ -791,6 +793,15 @@ void WinDaemon::writePlatformDiagnostics(DiagnosticsFile &file)
 
 void WinDaemon::updateSplitTunnelRules()
 {
+    // The firewall ignores app rules when split tunnel is off.  Clear them in
+    // the app monitor too, so it stops monitoring process creation - that's
+    // expensive, and it isn't needed.
+    if(!_settings.splitTunnelEnabled())
+    {
+        _appMonitor.setSplitTunnelRules({}, {});
+        return;
+    }
+
     // Try to load the link reader; this can fail.
     nullable_t<kapps::core::WinLinkReader> linkReader;
     try

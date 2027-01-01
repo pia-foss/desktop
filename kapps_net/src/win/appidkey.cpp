@@ -70,14 +70,10 @@ void AppIdKey::reset(const std::wstring &appPath)
 
     if(DWORD error = FwpmGetAppIdFromFileName(appPath.c_str(), &_pBlob))
     {
-        KAPPS_CORE_WARNING() << "Can't get app ID for" << appPath << "-"
-            << core::WinErrTracer{error};
+        // Don't trace the path, WinAppMonitor does this for every process
+        KAPPS_CORE_WARNING() << "Can't get app ID -" << core::WinErrTracer{error};
         _pBlob = nullptr;
         // Rely on the filter addition failing later
-    }
-    else if(_pBlob)
-    {
-        KAPPS_CORE_INFO() << "Got app ID for" << appPath;
     }
 }
 
