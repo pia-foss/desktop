@@ -508,8 +508,16 @@ Item {
   NotificationStatus {
     id: reconnectNeeded
     title: uiTr("RECONNECT NEEDED")
-    message: uiTr("Reconnect to apply settings.")
-    tipText: uiTr("Some settings changes won't take effect until the next time you connect. Click to reconnect now.")
+    message: {
+      if(Daemon.state.vpnOnlyAppsHeld)
+        return uiTr("Apps you removed from \"Only VPN\" are still limited to the VPN.")
+      return uiTr("Reconnect to apply settings.")
+    }
+    tipText: {
+      if(Daemon.state.vpnOnlyAppsHeld)
+        return uiTr("After you reconnect or disconnect, these apps will no longer be limited to the VPN. Click to reconnect now.")
+      return uiTr("Some settings changes won't take effect until the next time you connect. Click to reconnect now.")
+    }
     clickable: true
     onClicked: { Daemon.connectVPN(); }
     severity: severities.info

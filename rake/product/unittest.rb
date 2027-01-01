@@ -50,6 +50,7 @@ module PiaUnitTest
             t << 'win_appmonitor'
             t << 'win_firewall'
             t << 'win_processtrace'
+            t << 'win_vpnonlyhold'
             t << 'wgservicejson'
         elsif Build.linux?
             t << 'core_fs'

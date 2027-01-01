@@ -125,6 +125,14 @@ class UdpSocketApp
         end
     end
 
+    # Run the app during the block
+    def self.run
+        app = new
+        yield app
+    ensure
+        app&.stop
+    end
+
     # Get the IP address from a STUN response's XOR-MAPPED-ADDRESS attribute
     def self.parse_response(response)
         pos = 20

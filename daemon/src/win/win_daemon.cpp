@@ -216,10 +216,23 @@ WinDaemon::WinDaemon(QObject* parent)
             &WinDaemon::updateSplitTunnelRules);
     updateSplitTunnelRules();
 
+    // "Only VPN" rules are held while the VPN is enabled
+    state().vpnEnabled.changed = [this]{updateSplitTunnelRules();};
+    connect(_connection, &VPNConnection::stateChanged, this,
+            [this](VPNConnection::State state, VPNConnection::State oldState)
+            {
+                if(state == VPNConnection::State::Connected && oldState != state)
+                {
+                    _vpnOnlyHold.connected();
+                    updateSplitTunnelRules();
+                }
+            });
+
     connect(&_settings, &DaemonSettings::splitTunnelEnabledChanged, this, [this]()
     {
         _wfpCalloutMonitor.doManualCheck();
-        // The app monitor only runs while split tunnel is enabled
+        // The app monitor only runs while split tunnel is enabled, or while
+        // "Only VPN" rules are held
         updateSplitTunnelRules();
     });
 
@@ -476,7 +489,7 @@ std::shared_ptr<NetworkAdapter> WinDaemon::recreateTunAdapter()
     return pTunAdapter;
 }
 
-void WinDaemon::onAboutToConnect()
+void WinDaemon::onAboutToConnect(bool userRequested)
 {
     // Reapply split tunnel rules.  If an app updates, the executables found
     // from the rules might change (likely for UWP apps because the package
@@ -487,6 +500,8 @@ void WinDaemon::onAboutToConnect()
     // updated rules to apply, but this is much better than restarting the
     // service or having to make a change to the rules just to force this
     // update.
+    if(userRequested)
+        _vpnOnlyHold.userConnecting();
     updateSplitTunnelRules();
 
     // If the WFP callout driver is installed but not loaded yet, load it now.
@@ -575,6 +590,16 @@ void WinDaemon::applyFirewallRules(kapps::net::FirewallParams params)
     Q_ASSERT(_pFirewall);   // Class invariant
     params.excludeApps = _appMonitor.getExcludedAppIds();
     params.vpnOnlyApps = _appMonitor.getVpnOnlyAppIds();
+    // If the user turned split tunnel off while connected, keep enforcing the
+    // "Only VPN" rules that are held.  Everything else that split tunnel does is
+    // off already.
+    if(!params.enableSplitTunnel && _vpnOnlyHold.hasVpnOnlyRules())
+    {
+        params.enableSplitTunnel = true;
+        params.allowLoopback = true;
+        params.bypassIpv4Subnets.clear();
+        params.bypassIpv6Subnets.clear();
+    }
     _pFirewall->applyRules(params);
 }
 
@@ -793,10 +818,18 @@ void WinDaemon::writePlatformDiagnostics(DiagnosticsFile &file)
 
 void WinDaemon::updateSplitTunnelRules()
 {
-    // The firewall ignores app rules when split tunnel is off.  Clear them in
-    // the app monitor too, so it stops monitoring process creation - that's
-    // expensive, and it isn't needed.
-    if(!_settings.splitTunnelEnabled())
+    // When split tunnel is off, there are no rules unless "Only VPN" rules are
+    // being held.  This clears the rules in the app monitor too, so it stops
+    // monitoring process creation - that's expensive, and it isn't needed.
+    _vpnOnlyHold.update(_state.vpnEnabled(), _settings.splitTunnelEnabled(),
+                        _settings.splitTunnelRules());
+    _state.vpnOnlyAppsHeld(_vpnOnlyHold.reconnectNeeded());
+    applySplitTunnelRules(_vpnOnlyHold.effectiveRules());
+}
+
+void WinDaemon::applySplitTunnelRules(const QVector<SplitTunnelRule> &rules)
+{
+    if(rules.isEmpty())
     {
         _appMonitor.setSplitTunnelRules({}, {});
         return;
@@ -821,10 +854,10 @@ void WinDaemon::updateSplitTunnelRules()
     AppExecutables excludedExes;
     AppExecutables vpnOnlyExes;
     // Guess that there will usually not be more executables than total rules
-    excludedExes.executables.reserve(_settings.splitTunnelRules().size());
-    vpnOnlyExes.executables.reserve(_settings.splitTunnelRules().size());
+    excludedExes.executables.reserve(rules.size());
+    vpnOnlyExes.executables.reserve(rules.size());
 
-    for(const auto &rule : _settings.splitTunnelRules())
+    for(const auto &rule : rules)
     {
         AppExecutables *pExes{};
         if(rule.mode() == QStringLiteral("exclude"))

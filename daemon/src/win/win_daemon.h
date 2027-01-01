@@ -29,6 +29,7 @@
 #include "win_interfacemonitor.h"
 #include "win_dnscachecontrol.h"
 #include "win_wintun.h"
+#include "win_vpnonlyhold.h"
 #include <common/src/win/win_messagewnd.h>
 #include "servicemonitor.h"
 
@@ -72,7 +73,7 @@ public:
     std::shared_ptr<NetworkAdapter> recreateTunAdapter();
 
 private:
-    void onAboutToConnect();
+    void onAboutToConnect(bool userRequested);
     // Check whether the TAP adapter is installed and update DaemonState
     void checkTapAdapter();
 
@@ -81,6 +82,7 @@ private:
     // Firewall implementation and supporting methods
 protected:
     virtual void applyFirewallRules(kapps::net::FirewallParams params) override;
+    virtual bool splitTunnelNeedsReconnect() const override {return _vpnOnlyHold.reconnectNeeded();}
 
     // Other Daemon overrides and supporting methods
 protected:
@@ -91,6 +93,8 @@ protected:
 
     // Update split tunnel rules in WinAppMonitor
     void updateSplitTunnelRules();
+    // Resolve the rules to executables and give them to WinAppMonitor
+    void applySplitTunnelRules(const QVector<SplitTunnelRule> &rules);
 
 protected:
     nullable_t<kapps::net::Firewall> _pFirewall;
@@ -100,6 +104,8 @@ protected:
 
     ServiceMonitor _wfpCalloutMonitor;
     kapps::net::WinAppMonitor _appMonitor;
+    // Keeps "Only VPN" rules in force while the VPN is enabled
+    VpnOnlyHold _vpnOnlyHold;
     WintunModule _wintun;
     std::shared_ptr<WintunAdapter> _wintunAdapter = nullptr;
     // The TAP adapter usually appears to be missing briefly following an OS
