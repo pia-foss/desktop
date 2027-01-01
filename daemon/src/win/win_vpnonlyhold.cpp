@@ -43,6 +43,7 @@ namespace
 void VpnOnlyHold::update(bool vpnEnabled, bool splitTunnelEnabled,
                          const Rules &rules)
 {
+    _settings = rules;
     _current = splitTunnelEnabled ? rules : Rules{};
 
     if(!vpnEnabled)
@@ -73,6 +74,13 @@ void VpnOnlyHold::connected()
     _held = *_afterReconnect;
     _afterReconnect.clear();
     updateEffective();
+}
+
+auto VpnOnlyHold::trackedRules() const -> Rules
+{
+    Rules tracked{_effective};
+    addMissing(tracked, _settings);
+    return tracked;
 }
 
 bool VpnOnlyHold::hasVpnOnlyRules() const

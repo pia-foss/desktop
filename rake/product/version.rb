@@ -231,6 +231,7 @@ class PiaVersion
         brandh.defineString('BRAND_WINDOWS_WFP_PROVIDER_GUID', Build::BrandInfo['windowsWfpProviderGuid'])
         brandh.defineLiteral('BRAND_WINDOWS_WFP_SUBLAYER', Build::BrandInfo['windowsWfpSublayer'])
         brandh.defineString('BRAND_WINDOWS_WFP_SUBLAYER_GUID', Build::BrandInfo['windowsWfpSublayerGuid'])
+        brandh.defineLiteral('BRAND_WINDOWS_WFP_PROTECT_SUBLAYER', Build::BrandInfo['windowsWfpProtectSublayer'])
         # Product name and per-architecture product IDs of the legacy WinTUN MSI
         # package, used to find and uninstall it when upgrading.  The name is
         # empty for brands that never shipped it.

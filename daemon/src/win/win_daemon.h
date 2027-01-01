@@ -26,10 +26,12 @@
 #include "../daemon.h"
 #include "../networkmonitor.h"
 #include <kapps_net/src/win/win_appmonitor.h>
+#include <kapps_net/src/win/win_calloutcontrol.h>
 #include "win_interfacemonitor.h"
 #include "win_dnscachecontrol.h"
 #include "win_wintun.h"
 #include "win_vpnonlyhold.h"
+#include "win_appmanifest.h"
 #include <common/src/win/win_messagewnd.h>
 #include "servicemonitor.h"
 
@@ -93,8 +95,20 @@ protected:
 
     // Update split tunnel rules in WinAppMonitor
     void updateSplitTunnelRules();
-    // Resolve the rules to executables and give them to WinAppMonitor
-    void applySplitTunnelRules(const QVector<SplitTunnelRule> &rules);
+    // Resolve rules to the apps' executables
+    void resolveSplitTunnelRules(const QVector<SplitTunnelRule> &rules,
+                                 AppExecutables &excludedExes,
+                                 AppExecutables &vpnOnlyExes);
+
+    // Use the callout driver's process tracking if the driver is running and
+    // supports it
+    void connectCalloutControl();
+    // Stop using it if the driver is being stopped
+    void checkCalloutStopping();
+    void disconnectCalloutControl();
+    // Tell the driver about the processes of "Only VPN" apps that were already
+    // running
+    void sendVpnOnlyProcesses();
 
 protected:
     nullable_t<kapps::net::Firewall> _pFirewall;
@@ -103,6 +117,14 @@ protected:
     WinDnsCacheControl _dnsCacheControl;
 
     ServiceMonitor _wfpCalloutMonitor;
+    // Tells the callout driver which processes may only use the VPN.
+    // _appMonitor's signals use this, so it has to outlive _appMonitor.
+    kapps::net::CalloutControl _calloutControl;
+    // The driver can't be stopped while we have its control device open, but SCM
+    // doesn't notify us when a driver is stopping (see ServiceMonitor).  Check
+    // for that while it's open, so the driver can be updated or uninstalled
+    // while the daemon is running.
+    QTimer _calloutStopCheck;
     kapps::net::WinAppMonitor _appMonitor;
     // Keeps "Only VPN" rules in force while the VPN is enabled
     VpnOnlyHold _vpnOnlyHold;

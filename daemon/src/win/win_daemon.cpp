@@ -68,6 +68,13 @@ namespace
     GUID PIA_WFP_CALLOUT_CONNECT_AUTH_V4 = { 0xf6e93b65, 0x5cd0, 0x4b0d, { 0xa9, 0x4c, 0x13, 0xba, 0xfd, 0x92, 0xf4, 0x1c } };
     GUID PIA_WFP_CALLOUT_IPPACKET_INBOUND_V4 = { 0x6a564cd3, 0xd14e, 0x43dc, { 0x98, 0xde, 0xa4, 0x18, 0x14, 0x4d, 0x5d, 0xd2 } };
     GUID PIA_WFP_CALLOUT_IPPACKET_OUTBOUND_V4 = { 0xb06c0a5f, 0x2b58, 0x6753, { 0x85, 0x29, 0xad, 0x8f, 0x1c, 0x51, 0x5f, 0xf5 } };
+    // Newer drivers also have these, see CalloutControl
+    GUID PIA_WFP_CALLOUT_RESTRICTED_BIND_V4 = { 0x8667bd7c, 0xc87f, 0x49a1, { 0xb1, 0x51, 0x6a, 0xff, 0xb2, 0xc0, 0xd5, 0x38 } };
+    GUID PIA_WFP_CALLOUT_RESTRICTED_CONNECT_V4 = { 0x8a18d1b0, 0x5a56, 0x4b0f, { 0x85, 0xbc, 0x49, 0xff, 0xe7, 0xb9, 0x7c, 0xe7 } };
+    GUID PIA_WFP_CALLOUT_PROTECT_CONNECT_V4 = { 0xbafc2708, 0x5272, 0x403a, { 0xa6, 0x02, 0x1b, 0x90, 0xd4, 0x55, 0xdd, 0xe0 } };
+    GUID PIA_WFP_CALLOUT_PROTECT_CONNECT_V6 = { 0x2667323d, 0xe281, 0x496f, { 0x93, 0x0a, 0x11, 0xe1, 0xed, 0xd2, 0x49, 0x7b } };
+    GUID PIA_WFP_CALLOUT_PROTECT_ACCEPT_V4 = { 0x0dc6c88a, 0x15a8, 0x4112, { 0x9e, 0xc6, 0x9a, 0x8d, 0x54, 0xdf, 0x7b, 0x0a } };
+    GUID PIA_WFP_CALLOUT_PROTECT_ACCEPT_V6 = { 0xf5a354aa, 0x4230, 0x4623, { 0x87, 0xd0, 0xf0, 0x34, 0x43, 0xa1, 0xb4, 0x70 } };
 }
 
 WinUnbiasedDeadline::WinUnbiasedDeadline()
@@ -133,6 +140,7 @@ WinDaemon::WinDaemon(QObject* parent)
 
     config.brandInfo.wfpBrandProvider = BRAND_WINDOWS_WFP_PROVIDER;
     config.brandInfo.wfpBrandSublayer = BRAND_WINDOWS_WFP_SUBLAYER;
+    config.brandInfo.wfpBrandProtectSublayer = BRAND_WINDOWS_WFP_PROTECT_SUBLAYER;
 
     config.brandInfo.wfpCalloutBindV4 = PIA_WFP_CALLOUT_BIND_V4;
     config.brandInfo.wfpCalloutConnectV4 = PIA_WFP_CALLOUT_CONNECT_V4;
@@ -140,6 +148,12 @@ WinDaemon::WinDaemon(QObject* parent)
     config.brandInfo.wfpCalloutConnectAuthV4 = PIA_WFP_CALLOUT_CONNECT_AUTH_V4;
     config.brandInfo.wfpCalloutIppacketInboundV4 = PIA_WFP_CALLOUT_IPPACKET_INBOUND_V4;
     config.brandInfo.wfpCalloutIppacketOutboundV4 = PIA_WFP_CALLOUT_IPPACKET_OUTBOUND_V4;
+    config.brandInfo.wfpCalloutRestrictedBindV4 = PIA_WFP_CALLOUT_RESTRICTED_BIND_V4;
+    config.brandInfo.wfpCalloutRestrictedConnectV4 = PIA_WFP_CALLOUT_RESTRICTED_CONNECT_V4;
+    config.brandInfo.wfpCalloutProtectConnectV4 = PIA_WFP_CALLOUT_PROTECT_CONNECT_V4;
+    config.brandInfo.wfpCalloutProtectConnectV6 = PIA_WFP_CALLOUT_PROTECT_CONNECT_V6;
+    config.brandInfo.wfpCalloutProtectAcceptV4 = PIA_WFP_CALLOUT_PROTECT_ACCEPT_V4;
+    config.brandInfo.wfpCalloutProtectAcceptV6 = PIA_WFP_CALLOUT_PROTECT_ACCEPT_V6;
 
     config.brandInfo.enableDnscache = [this](bool enable)
     {
@@ -197,6 +211,8 @@ WinDaemon::WinDaemon(QObject* parent)
             [this](StateModel::NetExtensionState extState)
             {
                 state().netExtensionState(qEnumToString(extState));
+                if(extState == StateModel::NetExtensionState::NotInstalled)
+                    disconnectCalloutControl();
             });
     state().netExtensionState(qEnumToString(_wfpCalloutMonitor.lastState()));
     qInfo() << "Initial callout driver state:" << state().netExtensionState();
@@ -212,9 +228,19 @@ WinDaemon::WinDaemon(QObject* parent)
                                   Qt::QueuedConnection);
     };
 
+    // This can also be invoked on several threads, which CalloutControl allows
+    _appMonitor.vpnOnlyProcessAdded = [this](const kapps::net::CalloutControl::Process &process)
+    {
+        _calloutControl.addVpnOnlyProcess(process);
+    };
+    _calloutStopCheck.setInterval(1000);
+    connect(&_calloutStopCheck, &QTimer::timeout, this, &WinDaemon::checkCalloutStopping);
+
     connect(&_settings, &DaemonSettings::splitTunnelRulesChanged, this,
             &WinDaemon::updateSplitTunnelRules);
     updateSplitTunnelRules();
+    // The driver is still running if only the daemon was restarted
+    connectCalloutControl();
 
     // "Only VPN" rules are held while the VPN is enabled
     state().vpnEnabled.changed = [this]{updateSplitTunnelRules();};
@@ -538,9 +564,11 @@ void WinDaemon::onAboutToConnect(bool userRequested)
             break;
         case ServiceStatus::ServiceAlreadyStarted:
             qInfo() << "Callout driver is already running";
+            connectCalloutControl();
             break;
         case ServiceStatus::ServiceStarted:
             qInfo() << "Callout driver was started successfully";
+            connectCalloutControl();
             break;
         case ServiceStatus::ServiceRebootNeeded:
             // TODO - Display this in the client UI
@@ -590,6 +618,7 @@ void WinDaemon::applyFirewallRules(kapps::net::FirewallParams params)
     Q_ASSERT(_pFirewall);   // Class invariant
     params.excludeApps = _appMonitor.getExcludedAppIds();
     params.vpnOnlyApps = _appMonitor.getVpnOnlyAppIds();
+    params.protectVpnOnlyProcesses = !params.vpnOnlyApps.empty() && _calloutControl.active();
     // If the user turned split tunnel off while connected, keep enforcing the
     // "Only VPN" rules that are held.  Everything else that split tunnel does is
     // off already.
@@ -763,6 +792,10 @@ void WinDaemon::writePlatformDiagnostics(DiagnosticsFile &file)
     // WFP events dumps for each excluded app.  Can diagnose issues with split
     // tunnel app rules.
     _appMonitor.dump();
+    file.writeText("Callout driver process tracking",
+        QStringLiteral("supported: %1, active: %2")
+            .arg(_calloutControl.supported() ? QStringLiteral("yes") : QStringLiteral("no"),
+                 _calloutControl.active() ? QStringLiteral("yes") : QStringLiteral("no")));
     const auto &excludedApps = _appMonitor.getExcludedAppIds();
     int i=0;
     for(const auto &pAppId : excludedApps)
@@ -824,16 +857,79 @@ void WinDaemon::updateSplitTunnelRules()
     _vpnOnlyHold.update(_state.vpnEnabled(), _settings.splitTunnelEnabled(),
                         _settings.splitTunnelRules());
     _state.vpnOnlyAppsHeld(_vpnOnlyHold.reconnectNeeded());
-    applySplitTunnelRules(_vpnOnlyHold.effectiveRules());
+
+    // The driver goes first, so new processes are covered before the firewall
+    // rules change.  It tracks the apps even if split tunnel is off.
+    AppExecutables excludedExes, vpnOnlyExes;
+    resolveSplitTunnelRules(_vpnOnlyHold.trackedRules(), excludedExes, vpnOnlyExes);
+    _calloutControl.setRules(excludedExes.executables, vpnOnlyExes.executables);
+
+    // These only differ while split tunnel is off
+    if(_vpnOnlyHold.effectiveRules() != _vpnOnlyHold.trackedRules())
+    {
+        excludedExes = {};
+        vpnOnlyExes = {};
+        resolveSplitTunnelRules(_vpnOnlyHold.effectiveRules(), excludedExes, vpnOnlyExes);
+    }
+    _appMonitor.setSplitTunnelRules(excludedExes.executables, vpnOnlyExes.executables);
+    sendVpnOnlyProcesses();
+    // Whether the driver is enforcing the rules may have changed
+    queueApplyFirewallRules();
 }
 
-void WinDaemon::applySplitTunnelRules(const QVector<SplitTunnelRule> &rules)
+void WinDaemon::connectCalloutControl()
+{
+    if(!_calloutStopCheck.isActive() && _calloutControl.connect())
+    {
+        qInfo() << "Callout driver supports process tracking, active:"
+            << _calloutControl.active();
+        _calloutStopCheck.start();
+        sendVpnOnlyProcesses();
+        queueApplyFirewallRules();
+    }
+}
+
+void WinDaemon::checkCalloutStopping()
+{
+    ServiceHandle scm{::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
+    if(!scm)
+        return; // Can't tell
+    ServiceHandle service{::OpenServiceW(scm, L"PiaWfpCallout", SERVICE_QUERY_STATUS)};
+    SERVICE_STATUS status{};
+    if(!service || !::QueryServiceStatus(service, &status))
+        return;
+    if(status.dwCurrentState == SERVICE_STOP_PENDING || status.dwCurrentState == SERVICE_STOPPED)
+    {
+        qInfo() << "Callout driver is stopping, state:" << status.dwCurrentState;
+        disconnectCalloutControl();
+    }
+}
+
+void WinDaemon::disconnectCalloutControl()
+{
+    if(_calloutStopCheck.isActive())
+    {
+        _calloutStopCheck.stop();
+        _calloutControl.disconnect();
+        queueApplyFirewallRules();
+    }
+}
+
+void WinDaemon::sendVpnOnlyProcesses()
+{
+    if(_calloutControl.active())
+    {
+        for(const auto &process : _appMonitor.getVpnOnlyProcesses())
+            _calloutControl.addVpnOnlyProcess(process);
+    }
+}
+
+void WinDaemon::resolveSplitTunnelRules(const QVector<SplitTunnelRule> &rules,
+                                        AppExecutables &excludedExes,
+                                        AppExecutables &vpnOnlyExes)
 {
     if(rules.isEmpty())
-    {
-        _appMonitor.setSplitTunnelRules({}, {});
         return;
-    }
 
     // Try to load the link reader; this can fail.
     nullable_t<kapps::core::WinLinkReader> linkReader;
@@ -851,8 +947,6 @@ void WinDaemon::applySplitTunnelRules(const QVector<SplitTunnelRule> &rules)
     // UWP apps, links, etc.  Use an AppExecutables for each so we can
     // accumulate all calls to inspectUwpAppManifest() as well as normal apps.
     // We don't care about usesWwa here, that is handled when rules are created.
-    AppExecutables excludedExes;
-    AppExecutables vpnOnlyExes;
     // Guess that there will usually not be more executables than total rules
     excludedExes.executables.reserve(rules.size());
     vpnOnlyExes.executables.reserve(rules.size());
@@ -906,8 +1000,6 @@ void WinDaemon::applySplitTunnelRules(const QVector<SplitTunnelRule> &rules)
                 pExes->executables.insert(rule.path().toStdWString());
         }
     }
-
-    _appMonitor.setSplitTunnelRules(excludedExes.executables, vpnOnlyExes.executables);
 }
 
 class TraceMemSize : public kapps::core::OStreamInsertable<TraceMemSize>

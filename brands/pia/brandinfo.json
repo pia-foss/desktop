@@ -26,6 +26,7 @@
     "windowsWfpProviderGuid": "{08de3850-a416-4c47-b3ad-657c5ef140fb}",
     "windowsWfpSublayer": "{ 0xf31e288d, 0xde5a, 0x4522, { 0x94, 0x58, 0xde, 0x14, 0xeb, 0xd0, 0xa3, 0xf8 } }",
     "windowsWfpSublayerGuid": "{f31e288d-de5a-4522-9458-de14ebd0a3f8}",
+    "windowsWfpProtectSublayer": "{ 0xaf996075, 0xb0fe, 0x46cc, { 0xbf, 0xbf, 0x19, 0x54, 0x63, 0x22, 0x39, 0x9e } }",
     "linuxAppName": "privateinternetaccess",
     "updateJsonKeyName": "latest_version_piax",
     "linuxFwmarkBase": 12817,

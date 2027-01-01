@@ -187,6 +187,43 @@ private slots:
         hold.connected();
         QCOMPARE(hold.effectiveRules(), Rules{torrent});
     }
+
+    // The callout driver follows the apps' processes even when nothing is
+    // enforced, so it knows them all once split tunnel is turned on.
+    void rulesAreTrackedWhileSplitTunnelIsOff()
+    {
+        VpnOnlyHold hold;
+        hold.update(false, false, {torrent, game});
+        QCOMPARE(hold.effectiveRules(), Rules{});
+        QCOMPARE(hold.trackedRules(), (Rules{torrent, game}));
+    }
+
+    void trackedRulesAreTheEffectiveRules()
+    {
+        auto hold = connectedWith({torrent, game});
+        QCOMPARE(hold.trackedRules(), (Rules{torrent, game}));
+    }
+
+    void heldRulesAreTracked()
+    {
+        auto hold = connectedWith({torrent});
+        hold.update(true, false, {chat});
+        QCOMPARE(hold.trackedRules().size(), 2);
+        QVERIFY(hold.trackedRules().contains(torrent));
+        QVERIFY(hold.trackedRules().contains(chat));
+        // Released by the reconnect
+        hold.userConnecting();
+        hold.connected();
+        QCOMPARE(hold.trackedRules(), Rules{chat});
+    }
+
+    void removedRulesAreNotTrackedWhenVpnIsOff()
+    {
+        VpnOnlyHold hold;
+        hold.update(false, true, {torrent, chat});
+        hold.update(false, true, {chat});
+        QCOMPARE(hold.trackedRules(), Rules{chat});
+    }
 };
 
 QTEST_GUILESS_MAIN(tst_win_vpnonlyhold)

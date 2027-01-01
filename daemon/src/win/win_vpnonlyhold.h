@@ -62,6 +62,10 @@ public:
     // The rules to enforce - the rules from the settings, and any held rules.
     const Rules &effectiveRules() const {return _effective;}
 
+    // The rules whose processes the callout driver should track - the effective
+    // rules, and the rules from the settings even if split tunnel is off.
+    Rules trackedRules() const;
+
     // Whether any "Only VPN" rules are in force.  If so, split tunnel has to
     // stay active even if it is off in the settings.
     bool hasVpnOnlyRules() const;
@@ -75,6 +79,8 @@ private:
     void updateEffective();
 
 private:
+    // Rules from the settings, including when split tunnel is off
+    Rules _settings;
     // Rules from the settings; empty if split tunnel is off
     Rules _current;
     // "Only VPN" rules that have been in force during this connection
