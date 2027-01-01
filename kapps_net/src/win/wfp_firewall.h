@@ -35,6 +35,10 @@ class ProviderContext;
 
 extern const GUID zeroGuid;
 extern FWPM_SUBLAYER g_wfpSublayer;
+// Sublayer for the filters that check restricted processes in the callout driver.
+// These apply to all apps, so they're separate from the other rules - the other
+// rules are still evaluated after a filter in this sublayer permits a connection.
+extern FWPM_SUBLAYER g_wfpProtectSublayer;
 
 // Identifier types for different WFP objects.
 // WFP uses GUID for everything, so having separate types for these objects
@@ -70,6 +74,7 @@ public:
     bool open();
 
     bool installProvider();
+    bool installSublayer(const FWPM_SUBLAYER &newSublayer);
     bool uninstallProvider();
 
     WfpFilterObject add(const FirewallFilter& filter);
@@ -528,6 +533,37 @@ struct AppIdFilter : public ConditionalFirewallFilter<1, action, FWP_DIRECTION_O
     }
 };
 
+// Ranges containing all internet addresses, for a condition on
+// FWPM_CONDITION_IP_REMOTE_ADDRESS.
+//
+// Loopback, LAN, link-local, multicast and broadcast addresses are left out.
+template<FWP_IP_VERSION ipVersion>
+struct InternetRanges;
+
+template<>
+struct InternetRanges<FWP_IP_VERSION_V4>
+{
+    static constexpr std::size_t Count{7};
+    FWP_RANGE ranges[Count];
+
+    InternetRanges();
+    InternetRanges(const InternetRanges &) = delete;
+    InternetRanges &operator=(const InternetRanges &) = delete;
+};
+
+template<>
+struct InternetRanges<FWP_IP_VERSION_V6>
+{
+    static constexpr std::size_t Count{3};
+    FWP_RANGE ranges[Count];
+    // The ranges point to these addresses
+    FWP_BYTE_ARRAY16 low[Count], high[Count];
+
+    InternetRanges();
+    InternetRanges(const InternetRanges &) = delete;
+    InternetRanges &operator=(const InternetRanges &) = delete;
+};
+
 // Block an app's IPv4 traffic with internet addresses, unless it uses the VPN
 // tunnel's interface.  If tunnelLuid is 0 (not known), block it on all
 // interfaces.
@@ -539,28 +575,17 @@ template<FWP_DIRECTION direction>
 struct AppOutsideTunnelFilter : public ConditionalFirewallFilter<0, FWP_ACTION_BLOCK, direction, FWP_IP_VERSION_V4>
 {
 private:
-    static constexpr std::size_t RangeCount{7};
     UINT64 _tunnelLuid;
-    FWP_RANGE _ranges[RangeCount];
+    InternetRanges<FWP_IP_VERSION_V4> _ranges;
 
 public:
     AppOutsideTunnelFilter(const AppIdKey &appId, UINT64 tunnelLuid, uint8_t weight)
         : ConditionalFirewallFilter<0, FWP_ACTION_BLOCK, direction, FWP_IP_VERSION_V4>(weight),
-          _tunnelLuid{tunnelLuid}, _ranges{}
+          _tunnelLuid{tunnelLuid}
     {
         assert(!appId.empty());
-        static constexpr UINT32 internet[RangeCount][2]
-        {
-            {0x00000000, 0x09FFFFFF},   // up to 10.0.0.0/8
-            {0x0B000000, 0x7EFFFFFF},   // up to 127.0.0.0/8
-            {0x80000000, 0xA9FDFFFF},   // up to 169.254.0.0/16
-            {0xA9FF0000, 0xAC0FFFFF},   // up to 172.16.0.0/12
-            {0xAC200000, 0xC0A7FFFF},   // up to 192.168.0.0/16
-            {0xC0A90000, 0xDFFFFFFF},   // up to 224.0.0.0/4
-            {0xF0000000, 0xFFFFFFFE}    // up to 255.255.255.255
-        };
 
-        this->conditions.resize(RangeCount + (tunnelLuid ? 2 : 1));
+        this->conditions.resize(_ranges.Count + (tunnelLuid ? 2 : 1));
         this->numFilterConditions = static_cast<UINT32>(this->conditions.size());
         this->filterCondition = this->conditions.data();
 
@@ -568,13 +593,62 @@ public:
         if(tunnelLuid)
             this->template setCondition<FWP_UINT64>(FWPM_CONDITION_IP_LOCAL_INTERFACE, FWP_MATCH_NOT_EQUAL, &_tunnelLuid);
         // Conditions on the same field are OR'd
-        for(std::size_t i=0; i<RangeCount; ++i)
-        {
-            _ranges[i].valueLow.type = _ranges[i].valueHigh.type = FWP_UINT32;
-            _ranges[i].valueLow.uint32 = internet[i][0];
-            _ranges[i].valueHigh.uint32 = internet[i][1];
-            this->template setCondition<FWP_RANGE_TYPE>(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_RANGE, &_ranges[i]);
-        }
+        for(auto &range : _ranges.ranges)
+            this->template setCondition<FWP_RANGE_TYPE>(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_RANGE, &range);
+    }
+};
+
+// Check connections with internet addresses in the callout driver, unless they
+// use the VPN tunnel's interface.  This applies to all apps - the driver blocks
+// the connection if the process is restricted to the VPN, and otherwise leaves it
+// to the other rules.  If tunnelLuid is 0 (not known), check all interfaces.
+//
+// Local addresses are left to the other rules, like AppOutsideTunnelFilter.
+//
+// The driver doesn't always permit or block, so the action type is
+// FWP_ACTION_CALLOUT_UNKNOWN.  If the driver isn't loaded, the filter has no
+// effect.
+template<FWP_DIRECTION direction, FWP_IP_VERSION ipVersion>
+struct RestrictedOutsideTunnelFilter : public ConditionalFirewallFilter<0, FWP_ACTION_CALLOUT_UNKNOWN, direction, ipVersion>
+{
+private:
+    UINT64 _tunnelLuid;
+    InternetRanges<ipVersion> _ranges;
+
+public:
+    RestrictedOutsideTunnelFilter(const GUID &calloutKey, UINT64 tunnelLuid, uint8_t weight = 10)
+        : ConditionalFirewallFilter<0, FWP_ACTION_CALLOUT_UNKNOWN, direction, ipVersion>(weight),
+          _tunnelLuid{tunnelLuid}
+    {
+        this->action.calloutKey = calloutKey;
+        this->subLayerKey = g_wfpProtectSublayer.subLayerKey;
+        this->flags |= FWPM_FILTER_FLAG_PERMIT_IF_CALLOUT_UNREGISTERED;
+
+        this->conditions.resize(_ranges.Count + (tunnelLuid ? 1 : 0));
+        this->numFilterConditions = static_cast<UINT32>(this->conditions.size());
+        this->filterCondition = this->conditions.data();
+
+        if(tunnelLuid)
+            this->template setCondition<FWP_UINT64>(FWPM_CONDITION_IP_LOCAL_INTERFACE, FWP_MATCH_NOT_EQUAL, &_tunnelLuid);
+        // Conditions on the same field are OR'd
+        for(auto &range : _ranges.ranges)
+            this->template setCondition<FWP_RANGE_TYPE>(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_RANGE, &range);
+    }
+};
+
+// Redirect new sockets into the VPN if the callout driver has restricted the
+// process to the VPN.  Like RestrictedOutsideTunnelFilter, this applies to all
+// apps, and has no effect if the driver isn't loaded.
+struct RestrictedRedirectFilter : public CalloutFilter
+{
+    RestrictedRedirectFilter(const GUID &calloutKey, const GUID &layerKey,
+                             const GUID &provCtxt, uint8_t weight = 10)
+        : CalloutFilter(calloutKey, layerKey, weight)
+    {
+        action.type = FWP_ACTION_CALLOUT_UNKNOWN;
+        subLayerKey = g_wfpProtectSublayer.subLayerKey;
+        flags |= FWPM_FILTER_FLAG_HAS_PROVIDER_CONTEXT | FWPM_FILTER_FLAG_PERMIT_IF_CALLOUT_UNREGISTERED;
+        providerContextKey = provCtxt;
     }
 };
 

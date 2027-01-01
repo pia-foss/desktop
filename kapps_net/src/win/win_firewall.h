@@ -59,6 +59,17 @@ namespace kapps { namespace net {
             WfpCalloutObject splitCalloutIpInbound;
             WfpCalloutObject splitCalloutIpOutbound;
 
+            // Callouts and filters that check the processes restricted to the
+            // VPN by the callout driver
+            WfpCalloutObject restrictedCalloutBind;
+            WfpCalloutObject restrictedCalloutConnect;
+            WfpCalloutObject protectCalloutConnect[2];
+            WfpCalloutObject protectCalloutAccept[2];
+            WfpFilterObject restrictedBind;
+            WfpFilterObject restrictedConnect;
+            WfpFilterObject protectConnect[2];  // IPv4, IPv6
+            WfpFilterObject protectAccept[2];
+
             WfpProviderContextObject providerContextKey;
             WfpProviderContextObject vpnOnlyProviderContextKey;
 
@@ -127,6 +138,9 @@ namespace kapps { namespace net {
         bool _forceVpnOnlyDns;
         // Whether we need to force "bypass" apps to use the existing DNS.
         bool _forceBypassDns;
+        // Whether the callout driver tracks the processes of "VPN only" apps,
+        // so connections can be checked there too
+        bool _protectVpnOnlyProcesses;
         // Existing DNS servers on the physical interface
         std::vector<core::Ipv4Address> _existingDnsServers;
         // Effective DNS servers configured in PIA (empty = use existing)
@@ -145,6 +159,7 @@ namespace kapps { namespace net {
                 _blockDNS == other._blockDNS &&
                 _forceVpnOnlyDns == other._forceVpnOnlyDns &&
                 _forceBypassDns == other._forceBypassDns &&
+                _protectVpnOnlyProcesses == other._protectVpnOnlyProcesses &&
                 _existingDnsServers == other._existingDnsServers &&
                 _effectiveDnsServers == other._effectiveDnsServers;
         }
@@ -160,6 +175,7 @@ namespace kapps { namespace net {
                 << " - block DNS: " << _blockDNS
                 << " - force VPN-only DNS: " << _forceVpnOnlyDns
                 << " - force bypass DNS: " << _forceBypassDns
+                << " - protect VPN-only processes: " << _protectVpnOnlyProcesses
                 << " - existing DNS server count: " << _existingDnsServers.size()
                 << " - effective DNS server count: " << _effectiveDnsServers.size();
         }
@@ -213,7 +229,9 @@ namespace kapps { namespace net {
                                  const std::shared_ptr<const AppIdKey> &pAppId, bool rewriteDns);
             void createBlockAppFilters(SplitAppFilterMap &apps,
                                const std::shared_ptr<const AppIdKey> &pAppId);
-            void reapplySplitTunnelFirewall(const SplitTunnelFirewallParams &params,
+            // Create the rules for processes that the callout driver restricts to the VPN
+    void createRestrictedProcessFilters(bool redirect);
+    void reapplySplitTunnelFirewall(const SplitTunnelFirewallParams &params,
                                     const AppIdSet &newExcludedApps,
                                     const AppIdSet &newVpnOnlyApps,
                                     const AppIdSet &newVpnOnlyResolvers);

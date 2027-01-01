@@ -32,7 +32,7 @@ namespace
     enum : UINT64 {TunnelLuid = 0x35000000000000, OtherLuid = 0x6000000000000};
 
     bool matches(const FWPM_FILTER_CONDITION &condition, const AppIdKey &appId,
-                 UINT64 luid, UINT32 address)
+                 UINT64 luid, const QHostAddress &address)
     {
         const auto &value = condition.conditionValue;
         if(condition.fieldKey == FWPM_CONDITION_ALE_APP_ID)
@@ -48,12 +48,19 @@ namespace
             return condition.matchType == FWP_MATCH_NOT_EQUAL &&
                 value.type == FWP_UINT64 && *value.uint64 != luid;
         }
-        return condition.fieldKey == FWPM_CONDITION_IP_REMOTE_ADDRESS &&
-            condition.matchType == FWP_MATCH_RANGE && value.type == FWP_RANGE_TYPE &&
-            value.rangeValue->valueLow.type == FWP_UINT32 &&
-            value.rangeValue->valueHigh.type == FWP_UINT32 &&
-            value.rangeValue->valueLow.uint32 <= address &&
-            address <= value.rangeValue->valueHigh.uint32;
+        if(condition.fieldKey != FWPM_CONDITION_IP_REMOTE_ADDRESS ||
+           condition.matchType != FWP_MATCH_RANGE || value.type != FWP_RANGE_TYPE)
+            return false;
+        const FWP_VALUE &low{value.rangeValue->valueLow}, &high{value.rangeValue->valueHigh};
+        if(address.protocol() == QAbstractSocket::IPv6Protocol)
+        {
+            const Q_IPV6ADDR bytes{address.toIPv6Address()};
+            return low.type == FWP_BYTE_ARRAY16_TYPE && high.type == FWP_BYTE_ARRAY16_TYPE &&
+                std::memcmp(low.byteArray16->byteArray16, bytes.c, 16) <= 0 &&
+                std::memcmp(bytes.c, high.byteArray16->byteArray16, 16) <= 0;
+        }
+        return low.type == FWP_UINT32 && high.type == FWP_UINT32 &&
+            low.uint32 <= address.toIPv4Address() && address.toIPv4Address() <= high.uint32;
     }
 
     // Evaluate conditions like WFP: conditions on the same field are OR'd, then
@@ -61,7 +68,7 @@ namespace
     bool applies(const FWPM_FILTER &filter, const AppIdKey &appId, UINT64 luid,
                  const char *pAddress)
     {
-        const UINT32 address{QHostAddress{pAddress}.toIPv4Address()};
+        const QHostAddress address{pAddress};
         for(UINT32 i=0; i<filter.numFilterConditions; ++i)
         {
             bool anyMatch{false};
@@ -85,12 +92,29 @@ private:
     // These have to be programs that exist to get an app ID
     AppIdKey _app{L"C:\\Windows\\System32\\cmd.exe"};
     AppIdKey _otherApp{L"C:\\Windows\\System32\\notepad.exe"};
+    const GUID _callout{1}, _context{2};
+
+    // These filters apply to every process.  If the driver isn't loaded, they
+    // must neither block the whole system nor permit anything that the other
+    // rules block.
+    void verifyRestrictedFilter(const FWPM_FILTER &filter)
+    {
+        QVERIFY(filter.subLayerKey == g_wfpProtectSublayer.subLayerKey);
+        QVERIFY(filter.action.calloutKey == _callout);
+        QCOMPARE(filter.action.type, FWP_ACTION_TYPE{FWP_ACTION_CALLOUT_UNKNOWN});
+        QVERIFY(filter.flags & FWPM_FILTER_FLAG_PERSISTENT);
+        QVERIFY(filter.flags & FWPM_FILTER_FLAG_PERMIT_IF_CALLOUT_UNREGISTERED);
+        QVERIFY(!(filter.flags & FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT));
+    }
 
 private slots:
     void initTestCase()
     {
         QVERIFY(!_app.empty());
         QVERIFY(!_otherApp.empty());
+        // Normally set by FirewallEngine from the brand info
+        g_wfpSublayer.subLayerKey = GUID{3};
+        g_wfpProtectSublayer.subLayerKey = GUID{4};
     }
 
     void appIsBlockedOutsideTunnel()
@@ -134,6 +158,78 @@ private slots:
         AppOutsideTunnelFilter<FWP_DIRECTION_INBOUND> in{_app, TunnelLuid, 15};
         QCOMPARE(applies(out, _app, OtherLuid, QTest::currentDataTag()), blocked);
         QCOMPARE(applies(in, _app, OtherLuid, QTest::currentDataTag()), blocked);
+        // The callout driver checks the same connections, for any app
+        RestrictedOutsideTunnelFilter<FWP_DIRECTION_OUTBOUND, FWP_IP_VERSION_V4> anyOut{_callout, TunnelLuid};
+        RestrictedOutsideTunnelFilter<FWP_DIRECTION_INBOUND, FWP_IP_VERSION_V4> anyIn{_callout, TunnelLuid};
+        QCOMPARE(applies(anyOut, _otherApp, OtherLuid, QTest::currentDataTag()), blocked);
+        QCOMPARE(applies(anyIn, _otherApp, OtherLuid, QTest::currentDataTag()), blocked);
+        QVERIFY(!applies(anyOut, _otherApp, TunnelLuid, QTest::currentDataTag()));
+        QVERIFY(!applies(anyIn, _otherApp, TunnelLuid, QTest::currentDataTag()));
+    }
+
+    void restrictedIpv6IsChecked_data()
+    {
+        QTest::addColumn<bool>("checked");
+        for(const char *pAddress : {"::2", "::ffff:1.1.1.1", "64:ff9b::101:101",
+                "2000::", "2606:4700:4700::1111", "3fff::", "fbff:ffff::1",
+                "fe00::", "fe7f:ffff::1", "fec0::", "feff:ffff::1"})
+            QTest::newRow(pAddress) << true;
+        for(const char *pAddress : {"::1", "fc00::", "fd12::1", "fdff:ffff::1",
+                "fe80::", "fe80::1", "febf:ffff::1", "ff00::", "ff02::fb"})
+            QTest::newRow(pAddress) << false;
+    }
+    void restrictedIpv6IsChecked()
+    {
+        QFETCH(bool, checked);
+        RestrictedOutsideTunnelFilter<FWP_DIRECTION_OUTBOUND, FWP_IP_VERSION_V6> out{_callout, TunnelLuid};
+        RestrictedOutsideTunnelFilter<FWP_DIRECTION_INBOUND, FWP_IP_VERSION_V6> in{_callout, TunnelLuid};
+        QCOMPARE(applies(out, _app, OtherLuid, QTest::currentDataTag()), checked);
+        QCOMPARE(applies(in, _app, OtherLuid, QTest::currentDataTag()), checked);
+    }
+
+    void restrictedIsCheckedEverywhereWithoutTunnel()
+    {
+        RestrictedOutsideTunnelFilter<FWP_DIRECTION_OUTBOUND, FWP_IP_VERSION_V4> v4{_callout, 0};
+        QVERIFY(applies(v4, _app, TunnelLuid, "1.1.1.1"));
+        QVERIFY(!applies(v4, _app, TunnelLuid, "192.168.1.1"));
+        RestrictedOutsideTunnelFilter<FWP_DIRECTION_OUTBOUND, FWP_IP_VERSION_V6> v6{_callout, 0};
+        QVERIFY(applies(v6, _app, TunnelLuid, "2606:4700:4700::1111"));
+    }
+
+    void restrictedFiltersUseEachLayer()
+    {
+        RestrictedOutsideTunnelFilter<FWP_DIRECTION_OUTBOUND, FWP_IP_VERSION_V4> out4{_callout, TunnelLuid};
+        RestrictedOutsideTunnelFilter<FWP_DIRECTION_OUTBOUND, FWP_IP_VERSION_V6> out6{_callout, TunnelLuid};
+        RestrictedOutsideTunnelFilter<FWP_DIRECTION_INBOUND, FWP_IP_VERSION_V4> in4{_callout, TunnelLuid};
+        RestrictedOutsideTunnelFilter<FWP_DIRECTION_INBOUND, FWP_IP_VERSION_V6> in6{_callout, TunnelLuid};
+        RestrictedRedirectFilter redirect{_callout, FWPM_LAYER_ALE_BIND_REDIRECT_V4, _context};
+        QVERIFY(out4.layerKey == FWPM_LAYER_ALE_AUTH_CONNECT_V4);
+        QVERIFY(out6.layerKey == FWPM_LAYER_ALE_AUTH_CONNECT_V6);
+        QVERIFY(in4.layerKey == FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4);
+        QVERIFY(in6.layerKey == FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6);
+        QVERIFY(redirect.layerKey == FWPM_LAYER_ALE_BIND_REDIRECT_V4);
+        verifyRestrictedFilter(out4);
+        verifyRestrictedFilter(out6);
+        verifyRestrictedFilter(in4);
+        verifyRestrictedFilter(in6);
+        verifyRestrictedFilter(redirect);
+    }
+
+    void restrictedRedirectHasContext()
+    {
+        RestrictedRedirectFilter redirect{_callout, FWPM_LAYER_ALE_BIND_REDIRECT_V4, _context};
+        QCOMPARE(redirect.numFilterConditions, UINT32{0});
+        QVERIFY(redirect.flags & FWPM_FILTER_FLAG_HAS_PROVIDER_CONTEXT);
+        QVERIFY(redirect.providerContextKey == _context);
+    }
+
+    // The filters for restricted processes are evaluated before the others, so
+    // that the callouts see all connections
+    void protectSublayerIsFirst()
+    {
+        QVERIFY(g_wfpProtectSublayer.weight > g_wfpSublayer.weight);
+        QVERIFY(g_wfpProtectSublayer.flags & FWPM_SUBLAYER_FLAG_PERSISTENT);
+        QVERIFY(g_wfpProtectSublayer.providerKey == g_wfpSublayer.providerKey);
     }
 
     void bothDirectionsAreBlocked()
@@ -155,6 +251,14 @@ private slots:
         before._tunnelLuid = after._tunnelLuid = TunnelLuid;
         QVERIFY(before == after);
         after._tunnelLuid = OtherLuid;
+        QVERIFY(!(before == after));
+    }
+
+    // ... or if the driver starts or stops tracking processes
+    void newProcessProtectionIsDetected()
+    {
+        SplitTunnelFirewallParams before{}, after{};
+        after._protectVpnOnlyProcesses = true;
         QVERIFY(!(before == after));
     }
 };
