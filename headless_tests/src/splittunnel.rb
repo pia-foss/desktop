@@ -1,4 +1,5 @@
 require 'resolv'
+require 'timeout'
 require_relative 'command'
 require_relative 'retry'
 
@@ -85,5 +86,72 @@ class SplitTunnel
         ruby = Command.execute_with_output("where ruby")
         ruby_base = ruby.slice(0..(ruby.index('\bin')))
         Command.execute_with_output("where /R #{ruby_base} wget.exe").strip
+    end
+end
+
+# A Windows app that keeps using the same UDP socket.  It asks a STUN server for
+# its public IP address several times per second.
+class UdpSocketApp
+    PATH = "#{ENV['SystemRoot']}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+    STUN_SERVER = "stun.cloudflare.com"
+    STUN_PORT = 3478
+
+    def initialize
+        server = Resolv.getaddresses(STUN_SERVER).find { |ip| ip =~ Resolv::IPv4::Regex }
+        script = <<~SCRIPT
+            $udp = New-Object Net.Sockets.UdpClient 0
+            $udp.Client.ReceiveTimeout = 200
+            $server = New-Object Net.IPEndPoint ([Net.IPAddress]::Parse('#{server}')), #{STUN_PORT}
+            # Binding request, with the magic cookie and a transaction ID
+            [byte[]]$request = 0,1,0,0,0x21,0x12,0xA4,0x42,1,2,3,4,5,6,7,8,9,10,11,12
+            while($true) {
+                # These fail when the traffic is blocked
+                try {
+                    [void]$udp.Send($request, $request.Length, $server)
+                    $from = $null
+                    [Console]::WriteLine([BitConverter]::ToString($udp.Receive([ref]$from)).Replace('-', ''))
+                } catch {}
+                Start-Sleep -Milliseconds 100
+            }
+        SCRIPT
+        encoded = [script.encode('UTF-16LE')].pack('m0')
+        @io = IO.popen([PATH, '-NoProfile', '-EncodedCommand', encoded], err: File::NULL)
+        @ips = Queue.new
+        @thread = Thread.new do
+            while (line = @io.gets)
+                ip = self.class.parse_response([line.strip].pack('H*'))
+                @ips << ip if ip
+            end
+        end
+    end
+
+    # Get the IP address from a STUN response's XOR-MAPPED-ADDRESS attribute
+    def self.parse_response(response)
+        pos = 20
+        while pos + 12 <= response.length
+            type, length = response[pos, 4].unpack('nn')
+            if type == 0x20
+                return (response[pos + 8, 4].unpack1('N') ^ 0x2112A442).digits(256).reverse.join('.')
+            end
+            pos += 4 + (length + 3) / 4 * 4
+        end
+    end
+
+    # Wait for a response
+    def wait_for_ip(timeout = 15)
+        Timeout.timeout(timeout) { @ips.pop }
+    end
+
+    # Get the IP addresses from all responses in the next few seconds
+    def collect_ips(seconds)
+        @ips.clear
+        sleep(seconds)
+        Array.new(@ips.size) { @ips.pop }
+    end
+
+    def stop
+        Process.kill("KILL", @io.pid)
+        @thread.join
+        @io.close
     end
 end

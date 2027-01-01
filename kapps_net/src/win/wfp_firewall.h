@@ -528,6 +528,56 @@ struct AppIdFilter : public ConditionalFirewallFilter<1, action, FWP_DIRECTION_O
     }
 };
 
+// Block an app's IPv4 traffic with internet addresses, unless it uses the VPN
+// tunnel's interface.  If tunnelLuid is 0 (not known), block it on all
+// interfaces.
+//
+// Like the callout driver, this leaves loopback, LAN, multicast and broadcast
+// addresses to the other rules - see checkConnectRedirect() in Driver.c in
+// desktop-wfp-callout.
+template<FWP_DIRECTION direction>
+struct AppOutsideTunnelFilter : public ConditionalFirewallFilter<0, FWP_ACTION_BLOCK, direction, FWP_IP_VERSION_V4>
+{
+private:
+    static constexpr std::size_t RangeCount{7};
+    UINT64 _tunnelLuid;
+    FWP_RANGE _ranges[RangeCount];
+
+public:
+    AppOutsideTunnelFilter(const AppIdKey &appId, UINT64 tunnelLuid, uint8_t weight)
+        : ConditionalFirewallFilter<0, FWP_ACTION_BLOCK, direction, FWP_IP_VERSION_V4>(weight),
+          _tunnelLuid{tunnelLuid}, _ranges{}
+    {
+        assert(!appId.empty());
+        static constexpr UINT32 internet[RangeCount][2]
+        {
+            {0x00000000, 0x09FFFFFF},   // up to 10.0.0.0/8
+            {0x0B000000, 0x7EFFFFFF},   // up to 127.0.0.0/8
+            {0x80000000, 0xA9FDFFFF},   // up to 169.254.0.0/16
+            {0xA9FF0000, 0xAC0FFFFF},   // up to 172.16.0.0/12
+            {0xAC200000, 0xC0A7FFFF},   // up to 192.168.0.0/16
+            {0xC0A90000, 0xDFFFFFFF},   // up to 224.0.0.0/4
+            {0xF0000000, 0xFFFFFFFE}    // up to 255.255.255.255
+        };
+
+        this->conditions.resize(RangeCount + (tunnelLuid ? 2 : 1));
+        this->numFilterConditions = static_cast<UINT32>(this->conditions.size());
+        this->filterCondition = this->conditions.data();
+
+        this->template setCondition<FWP_BYTE_BLOB_TYPE>(FWPM_CONDITION_ALE_APP_ID, FWP_MATCH_EQUAL, appId.data());
+        if(tunnelLuid)
+            this->template setCondition<FWP_UINT64>(FWPM_CONDITION_IP_LOCAL_INTERFACE, FWP_MATCH_NOT_EQUAL, &_tunnelLuid);
+        // Conditions on the same field are OR'd
+        for(std::size_t i=0; i<RangeCount; ++i)
+        {
+            _ranges[i].valueLow.type = _ranges[i].valueHigh.type = FWP_UINT32;
+            _ranges[i].valueLow.uint32 = internet[i][0];
+            _ranges[i].valueHigh.uint32 = internet[i][1];
+            this->template setCondition<FWP_RANGE_TYPE>(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_RANGE, &_ranges[i]);
+        }
+    }
+};
+
 template<FWP_IP_VERSION ipVersion>
 struct SplitFilter : public AppIdFilter<ipVersion>
 {

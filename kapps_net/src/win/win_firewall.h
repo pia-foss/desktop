@@ -74,6 +74,12 @@ namespace kapps { namespace net {
         // Filter to block IPv4 traffic from app, used for only-VPN apps when
         // disconnected
         WfpFilterObject blockAppIpv4;
+        // Filters to block internet traffic that isn't using the tunnel, used
+        // for only-VPN apps.  The callouts below send new connections into the
+        // tunnel, but they can't move sockets that existed before the filters
+        // did, and they don't affect connections that the app accepts.
+        WfpFilterObject blockOutsideTunnelOut;
+        WfpFilterObject blockOutsideTunnelIn;
         // Filter to block IPv6 traffic from app, used for only-VPN apps in all
         // connection states
         WfpFilterObject blockAppIpv6;
@@ -105,6 +111,8 @@ namespace kapps { namespace net {
         unsigned _physicalNetPrefix;
         // Local IP of the VPN tunnel device
         std::string _tunnelIp;
+        // LUID of the VPN tunnel device, 0 if not known
+        UINT64 _tunnelLuid;
         // Whether we are connected to the VPN right now.
         bool _isConnected;
         // Whether we have connected since enabling the VPN (FirewallParams::hasConnected)
@@ -130,6 +138,7 @@ namespace kapps { namespace net {
             return _physicalIp == other._physicalIp &&
                 _physicalNetPrefix == other._physicalNetPrefix &&
                 _tunnelIp == other._tunnelIp &&
+                _tunnelLuid == other._tunnelLuid &&
                 _isConnected == other._isConnected &&
                 _hasConnected == other._hasConnected &&
                 _vpnDefaultRoute == other._vpnDefaultRoute &&
@@ -145,6 +154,7 @@ namespace kapps { namespace net {
             os << "- physical IP known: " << !_physicalIp.empty()
                 << " - physical net prefix: " << _physicalNetPrefix
                 << " - tunnel IP known: " << !_tunnelIp.empty()
+                << " - tunnel LUID known: " << (_tunnelLuid != 0)
                 << " - have connected: " << _hasConnected
                 << " - VPN default route: " << _vpnDefaultRoute
                 << " - block DNS: " << _blockDNS

@@ -502,6 +502,7 @@ void WinFirewall::applyRules(const FirewallParams &params)
     newSplitParams._physicalIp = splitTunnelPhysIp;
     newSplitParams._physicalNetPrefix = splitTunnelPhysNetPrefix;
     newSplitParams._tunnelIp = params.tunnelDeviceLocalAddress;
+    newSplitParams._tunnelLuid = luid;
     newSplitParams._isConnected = params.isConnected;
     newSplitParams._hasConnected = params.hasConnected;
     newSplitParams._vpnDefaultRoute = !params.bypassDefaultApps;
@@ -619,6 +620,8 @@ void WinFirewall::removeSplitTunnelAppFilters(SplitAppFilterMap &apps,
         deactivateFilter(oldApp.second.splitAppFlowEstablished, true);
         deactivateFilter(oldApp.second.permitApp, true);
         deactivateFilter(oldApp.second.blockAppIpv4, true);
+        deactivateFilter(oldApp.second.blockOutsideTunnelOut, true);
+        deactivateFilter(oldApp.second.blockOutsideTunnelIn, true);
         deactivateFilter(oldApp.second.blockAppIpv6, true);
     }
     apps.clear();
@@ -682,6 +685,12 @@ void WinFirewall::createOnlyVPNAppFilters(SplitAppFilterMap &apps,
         // of this, but keep this per-app rule around for robustness.
         activateFilter(appFilters.blockAppIpv6, true,
                        AppIdFilter<FWP_IP_VERSION_V6, FWP_ACTION_BLOCK>{*pAppId, 14});
+        // This is above the DNS permit below, so a DNS flow that we wouldn't
+        // rewrite (because it already existed) is blocked too.
+        activateFilter(appFilters.blockOutsideTunnelOut, true,
+                       AppOutsideTunnelFilter<FWP_DIRECTION_OUTBOUND>{*pAppId, _lastSplitParams._tunnelLuid, 15});
+        activateFilter(appFilters.blockOutsideTunnelIn, true,
+                       AppOutsideTunnelFilter<FWP_DIRECTION_INBOUND>{*pAppId, _lastSplitParams._tunnelLuid, 15});
         activateFilter(appFilters.splitAppBind, true,
                         SplitFilter<FWP_IP_VERSION_V4>{*pAppId,
                             _config.brandInfo.wfpCalloutBindV4,
@@ -702,7 +711,7 @@ void WinFirewall::createOnlyVPNAppFilters(SplitAppFilterMap &apps,
             // intended address
             activateFilter(appFilters.appPermitAnyDns, true,
                             AppDNSFilter<FWP_ACTION_PERMIT, FWP_DIRECTION_OUTBOUND, FWP_IP_VERSION_V4>{
-                                *pAppId, 15});
+                                *pAppId, 14});
             activateFilter(appFilters.splitAppFlowEstablished, true,
                             SplitFilter<FWP_IP_VERSION_V4>{*pAppId,
                                 _config.brandInfo.wfpCalloutFlowEstablishedV4,
@@ -726,6 +735,8 @@ void WinFirewall::createBlockAppFilters(SplitAppFilterMap &apps,
         // not connected).
         activateFilter(appFilters.blockAppIpv4, true,
                        AppIdFilter<FWP_IP_VERSION_V4, FWP_ACTION_BLOCK>{*pAppId, 14});
+        activateFilter(appFilters.blockOutsideTunnelIn, true,
+                       AppOutsideTunnelFilter<FWP_DIRECTION_INBOUND>{*pAppId, 0, 15});
         // Block IPv6, because the normal IPv6 firewall rule is not active when
         // disconnected (unless the killswitch is set to Always).
         activateFilter(appFilters.blockAppIpv6, true,

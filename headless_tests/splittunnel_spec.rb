@@ -122,6 +122,26 @@ describe "Split tunnel" do
                 bypass_vpn_result = Retriable.run(attempts: 5, delay: 1, expect: true) { SplitTunnel.can_connect(@bypass_vpn_query) }
                 expect(bypass_vpn_result).to be_truthy 
             end
+            it "When an \"Only VPN\" app opened its socket before connecting" do
+                skip("Only applies to Windows") unless SystemUtil.windows?
+                PiaCtl.disconnect unless PiaCtl.get("connectionstate") == "Disconnected"
+                PiaCtl.set_unstable("splitTunnelEnabled", false)
+                app = UdpSocketApp.new
+                begin
+                    # The app has to work before the rules apply
+                    local_ip = app.wait_for_ip
+
+                    SplitTunnel.setup_split_tunnel_default_route(defaultTunnelAction)
+                    PiaCtl.set_unstable("splitTunnelRules", [{linkTarget: "", mode: "include", path: UdpSocketApp::PATH}])
+                    PiaCtl.connect
+                    sleep(2)
+
+                    # Its traffic can be blocked or use the VPN, but can't go outside the VPN
+                    expect(app.collect_ips(5)).not_to include(local_ip)
+                ensure
+                    app.stop
+                end
+            end
         end
     end
 end
