@@ -48,6 +48,7 @@ module PiaUnitTest
         if Build.windows?
             t << 'wfp_filters'
             t << 'win_appmonitor'
+            t << 'win_calloutcontrol'
             t << 'win_firewall'
             t << 'win_processtrace'
             t << 'win_vpnonlyhold'
