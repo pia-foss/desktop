@@ -36,8 +36,14 @@ struct WinCloseCryptMsg
     void operator()(HCRYPTMSG handle){::CryptMsgClose(handle);}
 };
 
+struct WinFreeCertContext
+{
+    void operator()(PCCERT_CONTEXT pContext){::CertFreeCertificateContext(pContext);}
+};
+
 using WinCertStore = WinGenericHandle<HCERTSTORE, WinCloseCertStore>;
 using WinCryptMsg = WinGenericHandle<HCRYPTMSG, WinCloseCryptMsg>;
+using WinCertContext = WinGenericHandle<PCCERT_CONTEXT, WinFreeCertContext>;
 
 std::wstring winGetSignerName(WinCertStore &certStore, WinCryptMsg &cryptMsg,
                               const std::wstring &path, DWORD signerIndex);
@@ -123,13 +129,13 @@ std::wstring winGetSignerName(WinCertStore &certStore, WinCryptMsg &cryptMsg,
     signCertInfo.Issuer = pSignerInfo->Issuer;
     signCertInfo.SerialNumber = pSignerInfo->SerialNumber;
 
-    const CERT_CONTEXT *pCertContext = ::CertFindCertificateInStore(certStore,
-                                                                    X509_ASN_ENCODING|PKCS_7_ASN_ENCODING,
-                                                                    0,
-                                                                    CERT_FIND_SUBJECT_CERT,
-                                                                    &signCertInfo,
-                                                                    nullptr);
-    if(!pCertContext)
+    WinCertContext certContext{::CertFindCertificateInStore(certStore,
+                                                            X509_ASN_ENCODING|PKCS_7_ASN_ENCODING,
+                                                            0,
+                                                            CERT_FIND_SUBJECT_CERT,
+                                                            &signCertInfo,
+                                                            nullptr)};
+    if(!certContext)
     {
         KAPPS_CORE_WARNING() << "Failed to find certificate for signature"
             << signerIndex << "of" << path;
@@ -137,7 +143,7 @@ std::wstring winGetSignerName(WinCertStore &certStore, WinCryptMsg &cryptMsg,
     }
 
     // Get the size of the Subject name
-    DWORD subjSize = ::CertGetNameString(pCertContext,
+    DWORD subjSize = ::CertGetNameString(certContext.get(),
                                          CERT_NAME_SIMPLE_DISPLAY_TYPE, 0,
                                          nullptr, nullptr, 0);
     // subjSize includes the terminating null char; this function returns 1 if
@@ -151,7 +157,7 @@ std::wstring winGetSignerName(WinCertStore &certStore, WinCryptMsg &cryptMsg,
 
     std::wstring name;
     name.resize(subjSize);
-    subjSize = ::CertGetNameString(pCertContext, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+    subjSize = ::CertGetNameString(certContext.get(), CERT_NAME_SIMPLE_DISPLAY_TYPE,
                                    0, nullptr, name.data(), name.size());
     if(subjSize <= 1)
     {
