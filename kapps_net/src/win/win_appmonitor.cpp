@@ -21,8 +21,11 @@
 #include <kapps_core/src/win/win_error.h>
 #include <kapps_core/src/stringslice.h>
 #include <Psapi.h>
+#include <TlHelp32.h>
 #include <comutil.h>
+#include <algorithm>
 #include <array>
+#include <vector>
 
 #pragma comment(lib, "comsuppw.lib")
 #pragma comment(lib, "Wbemuuid.lib")
@@ -34,6 +37,9 @@ namespace kapps { namespace net {
 // - Process creation notifications are received via WMI on a WMI thread.
 // - Process terminate notifications are received on thread pool threads using
 //   RegisterWaitForSingleObject() on each process handle.
+// - WinAppMonitor's worker thread connects to WMI, and it checks the processes
+//   that are already running when monitoring starts.  The product's thread only
+//   sets the rules, so it never waits for these.
 //
 //      .-----.                                              .-------------.
 //      | WMI |                                              | Thread pool |
@@ -57,6 +63,75 @@ namespace kapps { namespace net {
 //                    .---------.
 //                    | Product |
 //                    '---------'
+
+namespace
+{
+    std::uint64_t fileTimeValue(const FILETIME &time)
+    {
+        return (static_cast<std::uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+    }
+
+    WinHandle openProcess(DWORD pid)
+    {
+        return WinHandle{::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid)};
+    }
+
+    // Returns 0 if the time can't be read, or if there's no handle
+    std::uint64_t processCreateTime(const WinHandle &process)
+    {
+        FILETIME created, ignored1, ignored2, ignored3;
+        if(!::GetProcessTimes(process.get(), &created, &ignored1, &ignored2, &ignored3))
+            return 0;
+        return fileTimeValue(created);
+    }
+
+    struct RunningProcess
+    {
+        WinHandle _handle;
+        DWORD _pid, _parentPid;
+        std::uint64_t _createTime;
+    };
+
+    // List the running processes, oldest first.  This is empty if they can't be
+    // listed.
+    std::vector<RunningProcess> listRunningProcesses()
+    {
+        std::vector<RunningProcess> processes;
+        WinHandle snapshot{::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)};
+        // Toolhelp returns INVALID_HANDLE_VALUE for errors, not nullptr
+        if(snapshot.get() == INVALID_HANDLE_VALUE)
+        {
+            KAPPS_CORE_WARNING() << "Unable to list running processes -"
+                << core::WinErrTracer{::GetLastError()};
+            return processes;
+        }
+
+        PROCESSENTRY32W entry{};
+        entry.dwSize = sizeof(entry);
+        for(BOOL found = ::Process32FirstW(snapshot.get(), &entry); found;
+            found = ::Process32NextW(snapshot.get(), &entry))
+        {
+            if(!entry.th32ProcessID || !entry.th32ParentProcessID)
+                continue;
+            // Protected processes can't be opened, and some will have exited
+            // since the snapshot; ignore them
+            WinHandle handle{openProcess(entry.th32ProcessID)};
+            const std::uint64_t createTime{processCreateTime(handle)};
+            if(createTime)
+            {
+                processes.push_back({std::move(handle), entry.th32ProcessID,
+                                     entry.th32ParentProcessID, createTime});
+            }
+        }
+
+        std::stable_sort(processes.begin(), processes.end(),
+            [](const RunningProcess &first, const RunningProcess &second)
+            {
+                return first._createTime < second._createTime;
+            });
+        return processes;
+    }
+}
 
 class SystemTimeTracer : public core::OStreamInsertable<SystemTimeTracer>
 {
@@ -121,6 +196,21 @@ WinAppTracker::WinAppTracker(SplitType type, core::WorkThread &cleanupThread)
 {
 }
 
+WinAppTracker::~WinAppTracker()
+{
+    {
+        std::lock_guard<std::mutex> lock{_mutex};
+        for(auto &proc : _procData)
+            cleanupProcess(proc.second);
+        for(auto &proc : _removedProcesses)
+            cleanupProcess(proc.second._data);
+        _procData.clear();
+        _removedProcesses.clear();
+    }
+    // Wait for the cleanup, onProcessExited() could still be running
+    _cleanupThread.syncInvoke([]{});
+}
+
 AppIdSet WinAppTracker::getAppIds() const
 {
     std::lock_guard<std::mutex> lock{_mutex};
@@ -141,7 +231,11 @@ bool WinAppTracker::setSplitTunnelRules(const std::unordered_set<std::wstring> &
     {
         std::shared_ptr<AppIdKey> pAppId{new AppIdKey{exe}};
         if(!*pAppId)
+        {
+            KAPPS_CORE_WARNING() << "Couldn't get app ID for" << _type << "rule"
+                << exe;
             continue;
+        }
         auto emplaceResult = addedApps.emplace(std::move(pAppId), ExcludedAppData{});
         if(emplaceResult.second)
             emplaceResult.first->second._targetPath = exe;
@@ -153,9 +247,18 @@ bool WinAppTracker::setSplitTunnelRules(const std::unordered_set<std::wstring> &
         auto itAddedApp = addedApps.find(itExistingApp->first);
         if(itAddedApp == addedApps.end())
         {
-            // No - remove it.  Remove all processes first
+            // No - remove it.  Remove all processes first, but remember them in
+            // case this rule comes back.
             for(const auto &pid : itExistingApp->second._runningProcesses)
-                _procData.erase(pid);
+            {
+                auto itProcData = _procData.find(pid);
+                assert(itProcData != _procData.end());  // Class invariant
+                RemovedProcess &removed = _removedProcesses[pid];
+                cleanupProcess(removed._data);  // No effect if it was added now
+                removed._data = std::move(itProcData->second);
+                removed._pRuleAppId = itExistingApp->first;
+                _procData.erase(itProcData);
+            }
             itExistingApp = _apps.erase(itExistingApp);
         }
         else
@@ -187,7 +290,27 @@ bool WinAppTracker::setSplitTunnelRules(const std::unordered_set<std::wstring> &
             // apps with long-lived "helpers" but those are much less common,
             // and we already have a caveat that apps may need to be restarted
             // after adding them anyway.
+            //
+            // (WinAppMonitor does scan once when it starts monitoring, since
+            // that happens whenever split tunnel is turned on.)
         }
+    }
+
+    // Track processes again if their rule came back.  They might not be found by
+    // looking at running processes, see _removedProcesses.
+    for(auto itRemoved = _removedProcesses.begin(); itRemoved != _removedProcesses.end(); )
+    {
+        auto itApp = _apps.find(itRemoved->second._pRuleAppId);
+        if(itApp == _apps.end() || _procData.count(itRemoved->first))
+        {
+            ++itRemoved;
+            continue;
+        }
+        itApp->second._runningProcesses.emplace(itRemoved->first);
+        ProcessData &data = _procData[itRemoved->first];
+        data = std::move(itRemoved->second._data);
+        data._excludedAppPos = itApp;
+        itRemoved = _removedProcesses.erase(itRemoved);
     }
 
     // It's possible the set of excluded app IDs might not have changed, but it
@@ -302,6 +425,16 @@ void WinAppTracker::checkNewParent(WinHandle &procHandle,
     // This means that apps whose "launcher" processes are very short-lived
     // should work, but if an intermediate process is very short-lived we might
     // not be able to identify their descendants.
+
+    // If we do know the parent, checkMatchingChild() already decided that this
+    // child doesn't match.  Just take the parent to indicate that it was ours.
+    if(_procData.count(parentPid))
+    {
+        parentHandle = {};
+        pParentAppId = {};
+        return;
+    }
+
     auto itParentApp = _apps.find(pParentAppId);
     // If the parent is an excluded app, it's ours - take parentHandle and
     // parentAppId to indicate this to the caller, and add it if it has any
@@ -381,12 +514,22 @@ void WinAppTracker::dumpNoLock() const
         }
     }
 
-    KAPPS_CORE_INFO() << "Total" << processes << "processes";
+    KAPPS_CORE_INFO() << "Total" << processes << "processes," << _removedProcesses.size()
+        << "from removed rules";
     if(processes != _procData.size())
     {
         KAPPS_CORE_WARNING() << "**MISMATCH** Expected" << processes << "- have"
             << _procData.size();
     }
+}
+
+void WinAppTracker::cleanupProcess(ProcessData &data)
+{
+    // We don't actually have to do any explicit processing on these work items,
+    // Any's destructor will destroy the underlying value when they're pulled
+    // from the queue.
+    if(data._pWaiter)
+        _cleanupThread.enqueue(std::move(data));
 }
 
 void WinAppTracker::addSplitProcess(ExcludedApps_t::iterator itMatchingApp,
@@ -490,6 +633,13 @@ void WinAppTracker::onProcessExited(HANDLE procHandle)
     // though, because the PID can't be reused until we close our process
     // handle, and we keep that handle open until the WinSingleWait is
     // destroyed, or until the process exit is processed here.
+    auto itRemoved = _removedProcesses.find(pid);
+    if(itRemoved != _removedProcesses.end())
+    {
+        cleanupProcess(itRemoved->second._data);
+        _removedProcesses.erase(itRemoved);
+    }
+
     auto itProcData = _procData.find(pid);
     if(itProcData == _procData.end())
     {
@@ -527,19 +677,9 @@ void WinAppTracker::onProcessExited(HANDLE procHandle)
 
     // We can't destroy the WinSingleWait in _pWaiter on this thread; it can't
     // be destroyed during its own callback.  Queue it over to the cleanup
-    // thread so it is destroyed there later.
-    //
-    // We don't actually have to do any explicit processing on these work items,
-    // Any's destructor will destroy the underlying value when they're pulled
-    // from the queue.
-    _cleanupThread.enqueue(std::move(itProcData->second._pWaiter));
-
-    // unique_ptr's move constructor has a stronger-than-normal postcondition
-    // that the moved-from object is always empty.
-    assert(!itProcData->second._pWaiter);
-
-    // Remove the process data.  Note that this closes procHandle, which is a
-    // copy of the handle owned by the process data.
+    // thread so it is destroyed there later.  That also closes procHandle, which
+    // is a copy of the handle owned by the process data.
+    cleanupProcess(itProcData->second);
     _procData.erase(itProcData);
 
     // App IDs have most likely changed.  It's possible they didn't if there is
@@ -638,6 +778,8 @@ bool WinSplitTunnelTracker::setSplitTunnelRules(const std::unordered_set<std::ws
 void WinSplitTunnelTracker::processCreated(WinHandle procHandle, Pid_t pid,
                                            WinHandle parentHandle, Pid_t parentPid)
 {
+    std::lock_guard<std::mutex> lock{_processCreatedMutex};
+
     std::wstring imgPath{getProcImagePath(procHandle)};
     std::shared_ptr<AppIdKey> pAppId;
     if(!imgPath.empty())
@@ -687,7 +829,7 @@ void WinSplitTunnelTracker::processCreated(WinHandle procHandle, Pid_t pid,
     if(!pParentAppId || !*pParentAppId)
     {
         KAPPS_CORE_WARNING() << "Couldn't get app ID for parent" << parentPid
-            << "of new process" << pid << "-" << imgPath;
+            << "of new process" << pid;
         return;
     }
     _vpnOnly.checkNewParent(procHandle, pAppId, imgPath, pid, parentHandle,
@@ -1030,55 +1172,98 @@ void WinAppMonitor::WbemEventSink::readNewProcess(IWbemClassObject &obj)
 }
 
 WinAppMonitor::WinAppMonitor()
+    : _monitorNeeded{false}, _activation{0}, _active{false},
+      _scannedActivation{0},
+      _worker{[](core::Any){}}  // Only used with queueInvoke()
 {
     _tracker.appIdsChanged = [this]{appIdsChanged();};
+    _worker.queueInvoke([this]{_pComInit.reset(new WinComInit{});});
+}
+
+WinAppMonitor::~WinAppMonitor()
+{
+    // Interrupt a scan if there is one
+    _monitorNeeded = false;
+    ++_activation;
+    // The COM objects have to be released on the worker thread
+    _worker.queueInvoke([this]
+    {
+        deactivate();
+        _pSvcs.reset();
+        _pComInit.reset();
+    });
+}
+
+void WinAppMonitor::updateMonitor()
+{
+    // If the rules change after this, updateMonitor() is called again.
+    const unsigned activation{_activation};
+    if(!_monitorNeeded)
+    {
+        deactivate();
+        return;
+    }
+
+    // If we weren't monitoring until now, apps could have been started in the
+    // meantime.  Scan after activating, so a process created during the scan
+    // isn't missed (it's fine if we see it twice).
+    if(activate() && _scannedActivation != activation &&
+        scanRunningProcesses(activation))
+    {
+        _scannedActivation = activation;
+    }
+}
+
+bool WinAppMonitor::connectWmi()
+{
+    if(_pSvcs)
+        return true;
 
     // Create the WMI locator
     auto pLocator = WinComPtr<IWbemLocator>::createInprocInst(CLSID_WbemLocator, IID_IWbemLocator);
     if(!pLocator)
     {
         KAPPS_CORE_WARNING() << "Unable to create WMI locator";   // Error traced by WinComPtr
-        return;
+        return false;
     }
 
     // Connect to WMI
+    WinComPtr<IWbemServices> pSvcs;
     HRESULT connectErr = pLocator->ConnectServer(_bstr_t{L"ROOT\\CIMV2"},
                                                  nullptr, nullptr, nullptr,
                                                  WBEM_FLAG_CONNECT_USE_MAX_WAIT,
                                                  nullptr, nullptr,
-                                                 _pSvcs.receive());
-    if(FAILED(connectErr) || !_pSvcs)
+                                                 pSvcs.receive());
+    if(FAILED(connectErr) || !pSvcs)
     {
         KAPPS_CORE_WARNING() << "Unable to connect to WMI -" << connectErr;
-        return;
+        return false;
     }
 
-    HRESULT proxyErr = ::CoSetProxyBlanket(_pSvcs.get(),
+    HRESULT proxyErr = ::CoSetProxyBlanket(pSvcs.get(),
                                            RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE,
                                            nullptr, RPC_C_AUTHN_LEVEL_CALL,
                                            RPC_C_IMP_LEVEL_IMPERSONATE,
                                            nullptr, EOAC_NONE);
     if(FAILED(proxyErr))
     {
-        KAPPS_CORE_WARNING() << "Unable to configure WMI proxy -" << connectErr;
-        return;
+        KAPPS_CORE_WARNING() << "Unable to configure WMI proxy -" << proxyErr;
+        return false;
     }
+
+    _pSvcs = std::move(pSvcs);
+    return true;
 }
 
-WinAppMonitor::~WinAppMonitor()
-{
-    deactivate();
-}
-
-void WinAppMonitor::activate()
+bool WinAppMonitor::activate()
 {
     if(_pSink || _pSinkStubSink)
-        return; // Already active, skip trace
+        return true; // Already active, skip trace
 
-    if(!_pSvcs)
+    if(!connectWmi())
     {
         KAPPS_CORE_WARNING() << "Can't activate monitor, couldn't connect to WMI";
-        return;
+        return false;
     }
 
     KAPPS_CORE_INFO() << "Activating monitor";
@@ -1087,7 +1272,7 @@ void WinAppMonitor::activate()
     if(!pAptmt)
     {
         KAPPS_CORE_WARNING() << "Unable to create apartment for WMI notifications";
-        return;
+        return false;
     }
 
     // Create an SWbemDateTime object - we need this to convert the funky
@@ -1098,7 +1283,7 @@ void WinAppMonitor::activate()
         // This hoses us because we can't verify process handles that we would
         // open.
         KAPPS_CORE_WARNING() << "Unable to create WbemDateTime converter";
-        return;
+        return false;
     }
 
     WinComPtr<WbemEventSink> pNewSink{new WbemEventSink{*this, std::move(pWbemDateTime)}};
@@ -1109,14 +1294,14 @@ void WinAppMonitor::activate()
     if(FAILED(stubErr) || !pSinkStubUnk)
     {
         KAPPS_CORE_WARNING() << "Unable to create WMI sink stub -" << stubErr;
-        return;
+        return false;
     }
 
     auto pNewSinkStubSink = pSinkStubUnk.queryInterface<IWbemObjectSink>(IID_IWbemObjectSink);
     if(!pNewSinkStubSink)
     {
         KAPPS_CORE_WARNING() << "Stub failed to return sink interface";
-        return;
+        return false;
     }
 
     // 'WITHIN 0.1' specifies the aggregation interval for these events.
@@ -1149,12 +1334,14 @@ void WinAppMonitor::activate()
     if(FAILED(queryErr))
     {
         KAPPS_CORE_WARNING() << "Unable to execute WMI query -" << queryErr;
-        return;
+        return false;
     }
 
     KAPPS_CORE_INFO() << "Successfully activated monitor";
     _pSink = std::move(pNewSink);
     _pSinkStubSink = std::move(pNewSinkStubSink);
+    _active = true;
+    return true;
 }
 
 void WinAppMonitor::deactivate()
@@ -1171,25 +1358,51 @@ void WinAppMonitor::deactivate()
         _pSink->disconnect();
     _pSinkStubSink.reset();
     _pSink.reset();
+    _active = false;
+}
+
+bool WinAppMonitor::scanRunningProcesses(unsigned activation)
+{
+    // Parents have to be checked before their children, so this needs the order
+    // from listRunningProcesses()
+    auto processes = listRunningProcesses();
+    if(processes.empty())
+        return false;
+
+    for(auto &process : processes)
+    {
+        if(_activation != activation)
+            return false;   // Interrupted
+        // As in WbemEventSink::readNewProcess(), a parent that's newer than the
+        // child is another process that reused the parent's PID.  If the parent
+        // has exited, there's no way to tell which app this process belongs to.
+        WinHandle parentHandle{openProcess(process._parentPid)};
+        if(parentHandle && processCreateTime(parentHandle) <= process._createTime)
+        {
+            _tracker.processCreated(std::move(process._handle), process._pid,
+                                    std::move(parentHandle), process._parentPid);
+        }
+    }
+    KAPPS_CORE_INFO() << "Checked" << processes.size() << "running processes";
+    return true;
 }
 
 void WinAppMonitor::setSplitTunnelRules(const std::unordered_set<std::wstring> &excludedExes,
                                         const std::unordered_set<std::wstring> &vpnOnlyExes)
 {
-    if(_tracker.setSplitTunnelRules(excludedExes, vpnOnlyExes))
+    const bool monitorNeeded{_tracker.setSplitTunnelRules(excludedExes, vpnOnlyExes)};
+    if(_monitorNeeded != monitorNeeded)
     {
-        activate();
+        _monitorNeeded = monitorNeeded;
+        ++_activation;
     }
-    else
-    {
-        deactivate();
-    }
+    _worker.queueInvoke([this]{updateMonitor();});
 }
 
 void WinAppMonitor::dump() const
 {
-    KAPPS_CORE_INFO() << "_pSvcs:" << !!_pSvcs << "- pSink:" << !!_pSink
-        << "- pSinkStubSink:" << !!_pSinkStubSink;
+    KAPPS_CORE_INFO() << "Monitor needed:" << _monitorNeeded.load()
+        << "- active:" << _active.load();
     _tracker.dump();
 }
 
