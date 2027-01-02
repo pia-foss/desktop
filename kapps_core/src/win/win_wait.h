@@ -37,7 +37,8 @@ class KAPPS_CORE_EXPORT WinSingleWait
 private:
     struct WinCloseWait
     {
-        void operator()(HANDLE wait){::UnregisterWait(wait);}
+        // INVALID_HANDLE_VALUE waits for a callback that's already running
+        void operator()(HANDLE wait){::UnregisterWaitEx(wait, INVALID_HANDLE_VALUE);}
     };
     using WinWaitHandle = WinGenericHandle<HANDLE, WinCloseWait>;
     
@@ -62,9 +63,10 @@ public:
                   bool once);
 
 private:
-    WinWaitHandle _wait;
     HANDLE _waitOnObject;
     std::function<void(HANDLE)> _callback;
+    // Declared last, so the wait is unregistered before _callback is destroyed
+    WinWaitHandle _wait;
 };
 
 }}

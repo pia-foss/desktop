@@ -36,14 +36,41 @@ struct WinCloseCryptMsg
     void operator()(HCRYPTMSG handle){::CryptMsgClose(handle);}
 };
 
+struct WinFreeCertContext
+{
+    void operator()(PCCERT_CONTEXT pContext){::CertFreeCertificateContext(pContext);}
+};
+
 using WinCertStore = WinGenericHandle<HCERTSTORE, WinCloseCertStore>;
 using WinCryptMsg = WinGenericHandle<HCRYPTMSG, WinCloseCryptMsg>;
+using WinCertContext = WinGenericHandle<PCCERT_CONTEXT, WinFreeCertContext>;
 
 std::wstring winGetSignerName(WinCertStore &certStore, WinCryptMsg &cryptMsg,
                               const std::wstring &path, DWORD signerIndex);
 
 std::set<std::wstring> winGetExecutableSigners(const std::wstring &path)
 {
+    std::set<std::wstring> signerSubjects;
+    winGetExecutableSigners(path, signerSubjects);
+    return signerSubjects;
+}
+
+bool winGetExecutableSigners(const std::wstring &path, std::set<std::wstring> &signerSubjects)
+{
+    signerSubjects.clear();
+
+    // CryptQueryObject() gives the same error if it can't open the file and if
+    // the file isn't signed
+    HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, 0, nullptr);
+    if(file == INVALID_HANDLE_VALUE)
+    {
+        KAPPS_CORE_WARNING() << "Failed to open" << path
+            << core::WinErrTracer{::GetLastError()};
+        return false;
+    }
+    WinHandle fileCloser{file};
     DWORD dwEncoding{0}, dwContentType{0}, dwFormatType{0};
     WinCertStore certStore;
     WinCryptMsg cryptMsg;
@@ -61,9 +88,10 @@ std::set<std::wstring> winGetExecutableSigners(const std::wstring &path)
                            cryptMsg.receive(),
                            nullptr))
     {
+        const DWORD error{::GetLastError()};
         KAPPS_CORE_WARNING() << "Failed to load signature information from" << path
-            << core::WinErrTracer{::GetLastError()};
-        return {};
+            << core::WinErrTracer{error};
+        return error == static_cast<DWORD>(CRYPT_E_NO_MATCH);   // Not signed
     }
 
     // Get the number of signers
@@ -75,11 +103,11 @@ std::set<std::wstring> winGetExecutableSigners(const std::wstring &path)
     {
         KAPPS_CORE_WARNING() << "Failed to load signer count for" << path
             << core::WinErrTracer{::GetLastError()};
-        return {};
+        return false;
     }
 
     KAPPS_CORE_INFO() << "Executable has" << signers << "signatures -" << path;
-    std::set<std::wstring> signerSubjects;
+    bool allRead{true};
     for(DWORD i=0; i<signers; ++i)
     {
         std::wstring signerSubject = winGetSignerName(certStore, cryptMsg, path, i);
@@ -88,9 +116,11 @@ std::set<std::wstring> winGetExecutableSigners(const std::wstring &path)
             KAPPS_CORE_INFO() << " -" << i << "-" << signerSubject;
             signerSubjects.insert(std::move(signerSubject));
         }
+        else
+            allRead = false;
     }
 
-    return signerSubjects;
+    return allRead;
 }
 
 std::wstring winGetSignerName(WinCertStore &certStore, WinCryptMsg &cryptMsg,
@@ -123,13 +153,13 @@ std::wstring winGetSignerName(WinCertStore &certStore, WinCryptMsg &cryptMsg,
     signCertInfo.Issuer = pSignerInfo->Issuer;
     signCertInfo.SerialNumber = pSignerInfo->SerialNumber;
 
-    const CERT_CONTEXT *pCertContext = ::CertFindCertificateInStore(certStore,
-                                                                    X509_ASN_ENCODING|PKCS_7_ASN_ENCODING,
-                                                                    0,
-                                                                    CERT_FIND_SUBJECT_CERT,
-                                                                    &signCertInfo,
-                                                                    nullptr);
-    if(!pCertContext)
+    WinCertContext certContext{::CertFindCertificateInStore(certStore,
+                                                            X509_ASN_ENCODING|PKCS_7_ASN_ENCODING,
+                                                            0,
+                                                            CERT_FIND_SUBJECT_CERT,
+                                                            &signCertInfo,
+                                                            nullptr)};
+    if(!certContext)
     {
         KAPPS_CORE_WARNING() << "Failed to find certificate for signature"
             << signerIndex << "of" << path;
@@ -137,7 +167,7 @@ std::wstring winGetSignerName(WinCertStore &certStore, WinCryptMsg &cryptMsg,
     }
 
     // Get the size of the Subject name
-    DWORD subjSize = ::CertGetNameString(pCertContext,
+    DWORD subjSize = ::CertGetNameString(certContext.get(),
                                          CERT_NAME_SIMPLE_DISPLAY_TYPE, 0,
                                          nullptr, nullptr, 0);
     // subjSize includes the terminating null char; this function returns 1 if
@@ -151,7 +181,7 @@ std::wstring winGetSignerName(WinCertStore &certStore, WinCryptMsg &cryptMsg,
 
     std::wstring name;
     name.resize(subjSize);
-    subjSize = ::CertGetNameString(pCertContext, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+    subjSize = ::CertGetNameString(certContext.get(), CERT_NAME_SIMPLE_DISPLAY_TYPE,
                                    0, nullptr, name.data(), name.size());
     if(subjSize <= 1)
     {

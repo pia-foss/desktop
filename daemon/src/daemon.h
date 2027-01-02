@@ -225,6 +225,10 @@ public:
 protected:
     virtual void applyFirewallRules(kapps::net::FirewallParams params) {}
 
+    // Whether a split tunnel change is waiting for a reconnect.  This is in
+    // addition to the settings that VPNConnection checks.
+    virtual bool splitTunnelNeedsReconnect() const {return false;}
+
 protected:
     Async<QJsonObject> loadAccountInfo(const QString& username, const QString& password, const QString& token);
     void resetAccountInfo();
@@ -380,7 +384,11 @@ signals:
 
     // The daemon is about to connect to the VPN.  Some platform daemons do last
     // minute initialization the first time this happens.
-    void aboutToConnect();
+    //
+    // userRequested is set if the user asked for this, rather than an automation
+    // rule, the end of a snooze, etc.  If the VPN is already enabled, this is a
+    // reconnect to apply settings.
+    void aboutToConnect(bool userRequested);
 
     // Networks have changed
     void networksChanged();

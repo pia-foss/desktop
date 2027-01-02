@@ -47,6 +47,11 @@ module PiaUnitTest
     ].tap do |t|
         if Build.windows?
             t << 'wfp_filters'
+            t << 'win_appmonitor'
+            t << 'win_calloutcontrol'
+            t << 'win_firewall'
+            t << 'win_processtrace'
+            t << 'win_vpnonlyhold'
             t << 'wgservicejson'
         elsif Build.linux?
             t << 'core_fs'
@@ -161,6 +166,7 @@ module PiaUnitTest
                 testExec
                     .useQt('Xml')
                     .lib('Ws2_32')
+                    .lib('Fwpuclnt') # appidkey.cpp, similarly
                     .linkArgs(['/IGNORE:4099'])
             elsif(Build.macos?)
                 testExec

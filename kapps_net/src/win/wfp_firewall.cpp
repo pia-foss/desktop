@@ -55,7 +55,60 @@ FWPM_SUBLAYER g_wfpSublayer = {
     { 0, NULL },
     9000
 };
+FWPM_SUBLAYER g_wfpProtectSublayer = {
+    GUID{}, { nullptr, nullptr },   // Initialized by WinFirewall::WinFirewall
+    FWPM_SUBLAYER_FLAG_PERSISTENT,
+    &g_wfpProvider.providerKey,
+    { 0, NULL },
+    // Evaluated before g_wfpSublayer
+    9001
+};
 
+InternetRanges<FWP_IP_VERSION_V4>::InternetRanges()
+    : ranges{}
+{
+    static constexpr UINT32 internet[Count][2]
+    {
+        {0x00000000, 0x09FFFFFF},   // up to 10.0.0.0/8
+        {0x0B000000, 0x7EFFFFFF},   // up to 127.0.0.0/8
+        {0x80000000, 0xA9FDFFFF},   // up to 169.254.0.0/16
+        {0xA9FF0000, 0xAC0FFFFF},   // up to 172.16.0.0/12
+        {0xAC200000, 0xC0A7FFFF},   // up to 192.168.0.0/16
+        {0xC0A90000, 0xDFFFFFFF},   // up to 224.0.0.0/4
+        {0xF0000000, 0xFFFFFFFE}    // up to 255.255.255.255
+    };
+    for(std::size_t i=0; i<Count; ++i)
+    {
+        ranges[i].valueLow.type = ranges[i].valueHigh.type = FWP_UINT32;
+        ranges[i].valueLow.uint32 = internet[i][0];
+        ranges[i].valueHigh.uint32 = internet[i][1];
+    }
+}
+
+InternetRanges<FWP_IP_VERSION_V6>::InternetRanges()
+    : ranges{}, low{}, high{}
+{
+    // The first 16 bits of each range
+    static constexpr UINT16 internet[Count][2]
+    {
+        {0x0000, 0xFBFF},   // up to fc00::/7
+        {0xFE00, 0xFE7F},   // up to fe80::/10
+        {0xFEC0, 0xFEFF}    // up to ff00::/8
+    };
+    for(std::size_t i=0; i<Count; ++i)
+    {
+        low[i].byteArray16[0] = static_cast<UINT8>(internet[i][0] >> 8);
+        low[i].byteArray16[1] = static_cast<UINT8>(internet[i][0]);
+        memset(high[i].byteArray16, 0xFF, sizeof(high[i].byteArray16));
+        high[i].byteArray16[0] = static_cast<UINT8>(internet[i][1] >> 8);
+        high[i].byteArray16[1] = static_cast<UINT8>(internet[i][1]);
+        ranges[i].valueLow.type = ranges[i].valueHigh.type = FWP_BYTE_ARRAY16_TYPE;
+        ranges[i].valueLow.byteArray16 = &low[i];
+        ranges[i].valueHigh.byteArray16 = &high[i];
+    }
+    // Skip :: and ::1 (loopback)
+    low[0].byteArray16[15] = 2;
+}
 
 FirewallFilter::FirewallFilter()
 {
@@ -103,6 +156,9 @@ FirewallEngine::FirewallEngine(const BrandInfo &brandInfo)
     g_wfpSublayer.displayData.name = brandInfo.pWfpFilterName;
     g_wfpSublayer.displayData.description = brandInfo.pWfpFilterDescription;
 
+    g_wfpProtectSublayer.subLayerKey = brandInfo.wfpBrandProtectSublayer;
+    g_wfpProtectSublayer.displayData = g_wfpSublayer.displayData;
+
     g_wfpProviderCtxDisplay.name = brandInfo.pWfpProviderCtxName;
     g_wfpProviderCtxDisplay.description = brandInfo.pWfpProviderCtxDescription;
 
@@ -148,13 +204,18 @@ bool FirewallEngine::installProvider()
         KAPPS_CORE_ERROR() << core::WinErrTracer{error};
         return false;
     }
+    return installSublayer(g_wfpSublayer) && installSublayer(g_wfpProtectSublayer);
+}
+
+bool FirewallEngine::installSublayer(const FWPM_SUBLAYER &newSublayer)
+{
     FWPM_SUBLAYER* sublayer;
-    switch (DWORD error = FwpmSubLayerGetByKey(_handle, &g_wfpSublayer.subLayerKey, &sublayer))
+    switch (DWORD error = FwpmSubLayerGetByKey(_handle, &newSublayer.subLayerKey, &sublayer))
     {
     case ERROR_SUCCESS:
         break;
     case FWP_E_SUBLAYER_NOT_FOUND:
-        if (error = FwpmSubLayerAdd(_handle, &g_wfpSublayer, NULL))
+        if (error = FwpmSubLayerAdd(_handle, &newSublayer, NULL))
         {
             KAPPS_CORE_ERROR() << core::WinErrTracer{error};
             return false;
@@ -171,11 +232,14 @@ bool FirewallEngine::installProvider()
 bool FirewallEngine::uninstallProvider()
 {
     bool result = true;
-    switch (DWORD error = FwpmSubLayerDeleteByKey(_handle, &g_wfpSublayer.subLayerKey))
+    for(const FWPM_SUBLAYER *pSublayer : {&g_wfpProtectSublayer, &g_wfpSublayer})
     {
-    case ERROR_SUCCESS: KAPPS_CORE_INFO() << "Removed WFP sublayer"; break;
-    case FWP_E_SUBLAYER_NOT_FOUND: break;
-    default: KAPPS_CORE_ERROR() << core::WinErrTracer{error}; result = false; break;
+        switch (DWORD error = FwpmSubLayerDeleteByKey(_handle, &pSublayer->subLayerKey))
+        {
+        case ERROR_SUCCESS: KAPPS_CORE_INFO() << "Removed WFP sublayer"; break;
+        case FWP_E_SUBLAYER_NOT_FOUND: break;
+        default: KAPPS_CORE_ERROR() << core::WinErrTracer{error}; result = false; break;
+        }
     }
     switch (DWORD error = FwpmProviderDeleteByKey(_handle, &g_wfpProvider.providerKey))
     {

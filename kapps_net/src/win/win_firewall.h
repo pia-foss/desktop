@@ -59,6 +59,17 @@ namespace kapps { namespace net {
             WfpCalloutObject splitCalloutIpInbound;
             WfpCalloutObject splitCalloutIpOutbound;
 
+            // Callouts and filters that check the processes restricted to the
+            // VPN by the callout driver
+            WfpCalloutObject restrictedCalloutBind;
+            WfpCalloutObject restrictedCalloutConnect;
+            WfpCalloutObject protectCalloutConnect[2];
+            WfpCalloutObject protectCalloutAccept[2];
+            WfpFilterObject restrictedBind;
+            WfpFilterObject restrictedConnect;
+            WfpFilterObject protectConnect[2];  // IPv4, IPv6
+            WfpFilterObject protectAccept[2];
+
             WfpProviderContextObject providerContextKey;
             WfpProviderContextObject vpnOnlyProviderContextKey;
 
@@ -74,9 +85,19 @@ namespace kapps { namespace net {
         // Filter to block IPv4 traffic from app, used for only-VPN apps when
         // disconnected
         WfpFilterObject blockAppIpv4;
+        // Filters to block internet traffic that isn't using the tunnel, used
+        // for only-VPN apps.  The callouts below send new connections into the
+        // tunnel, but they can't move sockets that existed before the filters
+        // did, and they don't affect connections that the app accepts.
+        WfpFilterObject blockOutsideTunnelOut;
+        WfpFilterObject blockOutsideTunnelIn;
         // Filter to block IPv6 traffic from app, used for only-VPN apps in all
         // connection states
         WfpFilterObject blockAppIpv6;
+        // Filter to block incoming IPv6 connections from the internet, used for
+        // only-VPN apps in all connection states.  (blockAppIpv6 only affects
+        // outgoing connections.)
+        WfpFilterObject blockOutsideTunnelInIpv6;
         // Filter to invoke callout for app in bind layer.  Used to force UDP
         // sockets to particular interfaces.
         WfpFilterObject splitAppBind;
@@ -105,6 +126,8 @@ namespace kapps { namespace net {
         unsigned _physicalNetPrefix;
         // Local IP of the VPN tunnel device
         std::string _tunnelIp;
+        // LUID of the VPN tunnel device, 0 if not known
+        UINT64 _tunnelLuid;
         // Whether we are connected to the VPN right now.
         bool _isConnected;
         // Whether we have connected since enabling the VPN (FirewallParams::hasConnected)
@@ -119,6 +142,9 @@ namespace kapps { namespace net {
         bool _forceVpnOnlyDns;
         // Whether we need to force "bypass" apps to use the existing DNS.
         bool _forceBypassDns;
+        // Whether the callout driver tracks the processes of "VPN only" apps,
+        // so connections can be checked there too
+        bool _protectVpnOnlyProcesses;
         // Existing DNS servers on the physical interface
         std::vector<core::Ipv4Address> _existingDnsServers;
         // Effective DNS servers configured in PIA (empty = use existing)
@@ -130,12 +156,14 @@ namespace kapps { namespace net {
             return _physicalIp == other._physicalIp &&
                 _physicalNetPrefix == other._physicalNetPrefix &&
                 _tunnelIp == other._tunnelIp &&
+                _tunnelLuid == other._tunnelLuid &&
                 _isConnected == other._isConnected &&
                 _hasConnected == other._hasConnected &&
                 _vpnDefaultRoute == other._vpnDefaultRoute &&
                 _blockDNS == other._blockDNS &&
                 _forceVpnOnlyDns == other._forceVpnOnlyDns &&
                 _forceBypassDns == other._forceBypassDns &&
+                _protectVpnOnlyProcesses == other._protectVpnOnlyProcesses &&
                 _existingDnsServers == other._existingDnsServers &&
                 _effectiveDnsServers == other._effectiveDnsServers;
         }
@@ -145,11 +173,13 @@ namespace kapps { namespace net {
             os << "- physical IP known: " << !_physicalIp.empty()
                 << " - physical net prefix: " << _physicalNetPrefix
                 << " - tunnel IP known: " << !_tunnelIp.empty()
+                << " - tunnel LUID known: " << (_tunnelLuid != 0)
                 << " - have connected: " << _hasConnected
                 << " - VPN default route: " << _vpnDefaultRoute
                 << " - block DNS: " << _blockDNS
                 << " - force VPN-only DNS: " << _forceVpnOnlyDns
                 << " - force bypass DNS: " << _forceBypassDns
+                << " - protect VPN-only processes: " << _protectVpnOnlyProcesses
                 << " - existing DNS server count: " << _existingDnsServers.size()
                 << " - effective DNS server count: " << _effectiveDnsServers.size();
         }
@@ -203,6 +233,8 @@ namespace kapps { namespace net {
                                  const std::shared_ptr<const AppIdKey> &pAppId, bool rewriteDns);
             void createBlockAppFilters(SplitAppFilterMap &apps,
                                const std::shared_ptr<const AppIdKey> &pAppId);
+            // Create the rules for processes that the callout driver restricts to the VPN
+            void createRestrictedProcessFilters(bool redirect);
             void reapplySplitTunnelFirewall(const SplitTunnelFirewallParams &params,
                                     const AppIdSet &newExcludedApps,
                                     const AppIdSet &newVpnOnlyApps,
@@ -212,6 +244,8 @@ namespace kapps { namespace net {
             const FirewallConfig _config{};
             kapps::net::SubnetBypass _subnetBypass;
             std::unique_ptr<FirewallEngine> _firewall{};
+            // Whether rules from a previous daemon might still be present
+            bool _removeExisting{true};
 
             // App IDs for resolver executables, needed to bind these programs
             // to the VPN when the default behavior is to bypass

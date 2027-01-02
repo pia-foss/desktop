@@ -66,6 +66,7 @@ public:
     JsonField(QString, connectionState, {})
     JsonField(bool, usingSlowInterval, {})
     JsonField(bool, needsReconnect, {})
+    JsonField(bool, vpnOnlyAppsHeld, {})
     JsonField(uint64_t, bytesReceived, {})
     JsonField(uint64_t, bytesSent, {})
     JsonField(int, forwardedPort, {})

@@ -209,10 +209,8 @@ WinFirewall::WinFirewall(FirewallConfig config)
         KAPPS_CORE_ERROR() << "Unable to initialize WFP firewall";
         _firewall.reset();
     }
-    else
-    {
-        _firewall->removeAll();
-    }
+    // Any rules left by a daemon that didn't shut down cleanly stay in place for
+    // now, so apps are still protected.  applyRules() replaces them.
 }
 
 WinFirewall::~WinFirewall()
@@ -304,6 +302,11 @@ void WinFirewall::applyRules(const FirewallParams &params)
         return;
 
     FirewallTransaction tx(_firewall.get());
+
+    // Remove rules left by a previous daemon in the same transaction that adds
+    // the new ones, so there is no time without rules.
+    if(_removeExisting && !_firewall->removeAll())
+        KAPPS_CORE_WARNING() << "Failed to remove some existing firewall rules";
 
 #define deactivateFilter(filterVariable, removeCondition) \
     do { \
@@ -502,11 +505,13 @@ void WinFirewall::applyRules(const FirewallParams &params)
     newSplitParams._physicalIp = splitTunnelPhysIp;
     newSplitParams._physicalNetPrefix = splitTunnelPhysNetPrefix;
     newSplitParams._tunnelIp = params.tunnelDeviceLocalAddress;
+    newSplitParams._tunnelLuid = luid;
     newSplitParams._isConnected = params.isConnected;
     newSplitParams._hasConnected = params.hasConnected;
     newSplitParams._vpnDefaultRoute = !params.bypassDefaultApps;
     newSplitParams._blockDNS = params.blockDNS;
     newSplitParams._forceVpnOnlyDns = newSplitParams._forceBypassDns = false;
+    newSplitParams._protectVpnOnlyProcesses = params.enableSplitTunnel && params.protectVpnOnlyProcesses;
 
     newSplitParams._effectiveDnsServers.reserve(params.effectiveDnsServers.size());
     for(const auto &effectiveDnsServer : params.effectiveDnsServers)
@@ -547,6 +552,7 @@ void WinFirewall::applyRules(const FirewallParams &params)
     _subnetBypass.updateRoutes(params);
 
     tx.commit();
+    _removeExisting = false;
 }
 
 void WinFirewall::updateAllBypassSubnetFilters(const FirewallParams &params)
@@ -619,7 +625,10 @@ void WinFirewall::removeSplitTunnelAppFilters(SplitAppFilterMap &apps,
         deactivateFilter(oldApp.second.splitAppFlowEstablished, true);
         deactivateFilter(oldApp.second.permitApp, true);
         deactivateFilter(oldApp.second.blockAppIpv4, true);
+        deactivateFilter(oldApp.second.blockOutsideTunnelOut, true);
+        deactivateFilter(oldApp.second.blockOutsideTunnelIn, true);
         deactivateFilter(oldApp.second.blockAppIpv6, true);
+        deactivateFilter(oldApp.second.blockOutsideTunnelInIpv6, true);
     }
     apps.clear();
 }
@@ -682,6 +691,14 @@ void WinFirewall::createOnlyVPNAppFilters(SplitAppFilterMap &apps,
         // of this, but keep this per-app rule around for robustness.
         activateFilter(appFilters.blockAppIpv6, true,
                        AppIdFilter<FWP_IP_VERSION_V6, FWP_ACTION_BLOCK>{*pAppId, 14});
+        // This is above the DNS permit below, so a DNS flow that we wouldn't
+        // rewrite (because it already existed) is blocked too.
+        activateFilter(appFilters.blockOutsideTunnelOut, true,
+                       AppOutsideTunnelFilter<FWP_DIRECTION_OUTBOUND>{*pAppId, _lastSplitParams._tunnelLuid, 15});
+        activateFilter(appFilters.blockOutsideTunnelIn, true,
+                       AppOutsideTunnelFilter<FWP_DIRECTION_INBOUND>{*pAppId, _lastSplitParams._tunnelLuid, 15});
+        activateFilter(appFilters.blockOutsideTunnelInIpv6, true,
+                       AppOutsideTunnelFilter<FWP_DIRECTION_INBOUND, FWP_IP_VERSION_V6>{*pAppId, _lastSplitParams._tunnelLuid, 15});
         activateFilter(appFilters.splitAppBind, true,
                         SplitFilter<FWP_IP_VERSION_V4>{*pAppId,
                             _config.brandInfo.wfpCalloutBindV4,
@@ -702,7 +719,7 @@ void WinFirewall::createOnlyVPNAppFilters(SplitAppFilterMap &apps,
             // intended address
             activateFilter(appFilters.appPermitAnyDns, true,
                             AppDNSFilter<FWP_ACTION_PERMIT, FWP_DIRECTION_OUTBOUND, FWP_IP_VERSION_V4>{
-                                *pAppId, 15});
+                                *pAppId, 14});
             activateFilter(appFilters.splitAppFlowEstablished, true,
                             SplitFilter<FWP_IP_VERSION_V4>{*pAppId,
                                 _config.brandInfo.wfpCalloutFlowEstablishedV4,
@@ -726,10 +743,49 @@ void WinFirewall::createBlockAppFilters(SplitAppFilterMap &apps,
         // not connected).
         activateFilter(appFilters.blockAppIpv4, true,
                        AppIdFilter<FWP_IP_VERSION_V4, FWP_ACTION_BLOCK>{*pAppId, 14});
+        activateFilter(appFilters.blockOutsideTunnelIn, true,
+                       AppOutsideTunnelFilter<FWP_DIRECTION_INBOUND>{*pAppId, 0, 15});
         // Block IPv6, because the normal IPv6 firewall rule is not active when
         // disconnected (unless the killswitch is set to Always).
         activateFilter(appFilters.blockAppIpv6, true,
                        AppIdFilter<FWP_IP_VERSION_V6, FWP_ACTION_BLOCK>{*pAppId, 14});
+        activateFilter(appFilters.blockOutsideTunnelInIpv6, true,
+                       AppOutsideTunnelFilter<FWP_DIRECTION_INBOUND, FWP_IP_VERSION_V6>{*pAppId, 0, 15});
+    }
+}
+
+void WinFirewall::createRestrictedProcessFilters(bool redirect)
+{
+    const auto &brand = _config.brandInfo;
+    const UINT64 luid{_lastSplitParams._tunnelLuid};
+
+    // Block connections outside the VPN.  Like the block rules for VPN-only
+    // apps, these don't depend on whether the VPN is connected.
+    activateFilter(_filters.protectCalloutConnect[0], true, Callout{FWPM_LAYER_ALE_AUTH_CONNECT_V4, brand.wfpCalloutProtectConnectV4});
+    activateFilter(_filters.protectCalloutConnect[1], true, Callout{FWPM_LAYER_ALE_AUTH_CONNECT_V6, brand.wfpCalloutProtectConnectV6});
+    activateFilter(_filters.protectCalloutAccept[0], true, Callout{FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, brand.wfpCalloutProtectAcceptV4});
+    activateFilter(_filters.protectCalloutAccept[1], true, Callout{FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, brand.wfpCalloutProtectAcceptV6});
+    activateFilter(_filters.protectConnect[0], true,
+                   RestrictedOutsideTunnelFilter<FWP_DIRECTION_OUTBOUND, FWP_IP_VERSION_V4>{brand.wfpCalloutProtectConnectV4, luid});
+    activateFilter(_filters.protectConnect[1], true,
+                   RestrictedOutsideTunnelFilter<FWP_DIRECTION_OUTBOUND, FWP_IP_VERSION_V6>{brand.wfpCalloutProtectConnectV6, luid});
+    activateFilter(_filters.protectAccept[0], true,
+                   RestrictedOutsideTunnelFilter<FWP_DIRECTION_INBOUND, FWP_IP_VERSION_V4>{brand.wfpCalloutProtectAcceptV4, luid});
+    activateFilter(_filters.protectAccept[1], true,
+                   RestrictedOutsideTunnelFilter<FWP_DIRECTION_INBOUND, FWP_IP_VERSION_V6>{brand.wfpCalloutProtectAcceptV6, luid});
+
+    // Send new sockets into the VPN, so processes that don't have an app rule
+    // yet work normally.
+    if(redirect)
+    {
+        activateFilter(_filters.restrictedCalloutBind, true, Callout{FWPM_LAYER_ALE_BIND_REDIRECT_V4, brand.wfpCalloutRestrictedBindV4});
+        activateFilter(_filters.restrictedCalloutConnect, true, Callout{FWPM_LAYER_ALE_CONNECT_REDIRECT_V4, brand.wfpCalloutRestrictedConnectV4});
+        activateFilter(_filters.restrictedBind, true,
+                       RestrictedRedirectFilter{brand.wfpCalloutRestrictedBindV4, FWPM_LAYER_ALE_BIND_REDIRECT_V4,
+                                                _filters.vpnOnlyProviderContextKey});
+        activateFilter(_filters.restrictedConnect, true,
+                       RestrictedRedirectFilter{brand.wfpCalloutRestrictedConnectV4, FWPM_LAYER_ALE_CONNECT_REDIRECT_V4,
+                                                _filters.vpnOnlyProviderContextKey});
     }
 }
 
@@ -789,6 +845,19 @@ void WinFirewall::reapplySplitTunnelFirewall(const SplitTunnelFirewallParams &pa
     {
         KAPPS_CORE_INFO() << "deactivate ConnectAuth callout object";
         deactivateFilter(_filters.splitCalloutConnectAuth, true);
+    }
+
+    // Remove the filters for restricted processes, then their callouts
+    deactivateFilter(_filters.restrictedBind, true);
+    deactivateFilter(_filters.restrictedConnect, true);
+    deactivateFilter(_filters.restrictedCalloutBind, true);
+    deactivateFilter(_filters.restrictedCalloutConnect, true);
+    for(std::size_t i=0; i<2; ++i)
+    {
+        deactivateFilter(_filters.protectConnect[i], true);
+        deactivateFilter(_filters.protectAccept[i], true);
+        deactivateFilter(_filters.protectCalloutConnect[i], true);
+        deactivateFilter(_filters.protectCalloutAccept[i], true);
     }
 
     // Remove all app filters
@@ -861,7 +930,8 @@ void WinFirewall::reapplySplitTunnelFirewall(const SplitTunnelFirewallParams &pa
     // These aren't needed if split tunnel is completely inactive, or if we are
     // just blocking VPN-only apps (per-app block rules don't require any
     // callouts).
-    if(createExcludedRules || (createVpnOnlyRules && createVpnOnlyBindRules))
+    const bool protectProcesses = _lastSplitParams._protectVpnOnlyProcesses;
+    if(createExcludedRules || ((createVpnOnlyRules || protectProcesses) && createVpnOnlyBindRules))
     {
         if(_lastSplitParams._forceVpnOnlyDns)
         {
@@ -1013,6 +1083,12 @@ void WinFirewall::reapplySplitTunnelFirewall(const SplitTunnelFirewallParams &pa
             createBypassAppFilters(excludedApps, _filters.providerContextKey,
                                    pAppId, bypassContext.rewriteDnsServer);
         }
+    }
+
+    if(protectProcesses)
+    {
+        KAPPS_CORE_INFO() << "Creating rules for processes restricted by the callout driver";
+        createRestrictedProcessFilters(createVpnOnlyBindRules);
     }
 
     if(createVpnOnlyRules)

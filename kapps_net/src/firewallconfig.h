@@ -60,6 +60,7 @@ struct KAPPS_NET_EXPORT BrandInfo
     // etc. by cleaning up the firewall rules for the provider/sublayer.
     GUID wfpBrandProvider;
     GUID wfpBrandSublayer;
+    GUID wfpBrandProtectSublayer;
     // These GUIDs identify the callout filters defined by the PIA WFP callout
     // driver.
     //
@@ -74,6 +75,14 @@ struct KAPPS_NET_EXPORT BrandInfo
     GUID wfpCalloutConnectAuthV4;
     GUID wfpCalloutIppacketInboundV4;
     GUID wfpCalloutIppacketOutboundV4;
+    // These callouts are only used when FirewallParams::protectVpnOnlyProcesses
+    // is set, older drivers don't have them.
+    GUID wfpCalloutRestrictedBindV4;
+    GUID wfpCalloutRestrictedConnectV4;
+    GUID wfpCalloutProtectConnectV4;
+    GUID wfpCalloutProtectConnectV6;
+    GUID wfpCalloutProtectAcceptV4;
+    GUID wfpCalloutProtectAcceptV6;
 
     // On Windows, WinFirewall must disable the Dnscache service for this to
     // work, since we can't have a system-wide DNS cache.  Disabling Dnscache

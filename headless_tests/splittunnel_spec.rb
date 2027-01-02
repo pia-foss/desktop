@@ -77,6 +77,35 @@ describe "Split tunnel" do
                 bypass_vpn_result = Retriable.run(attempts: 5, delay: 1, expect: proc {|result| result != vpn_ip}) { SplitTunnel.check_ip(@bypass_vpn_query) }
                 expect(bypass_vpn_result).not_to eq(vpn_ip)
             end
+            it "When split tunnel is turned off and on while connected", :aggregate_failures do
+                skip("Skipping until linux CI issues are fixed for arm VMs") if SystemUtil.linux? && SystemUtil.arch == :arm64
+                SplitTunnel.setup_split_tunnel_default_route(defaultTunnelAction)
+                SplitTunnel.set_app_split_tunnel_rule(@os)
+                # Disconnect and reconnect if VPNIP is returning local IP
+                # Workaround for a bug on linux, to be removed and replaced with   
+                # standard connect once the linux bug has been fixed.
+                Retriable.run(attempts: 3, delay: 0.2, expect: true) { 
+                    PiaCtl.disconnect 
+                    PiaCtl.connect 
+                    PiaCtl.get("pubip") != PiaCtl.get_vpn_ip
+                }
+                vpn_ip = PiaCtl.get_vpn_ip
+
+                # The rules are still in the settings while split tunnel is off, but they don't apply
+                PiaCtl.set_unstable("splitTunnelEnabled", false)
+                # If the VPN didn't have the default route, it only gets it after reconnecting
+                if defaultTunnelAction == :useVpn
+                    bypass_vpn_result = Retriable.run(attempts: 5, delay: 1, expect: vpn_ip) { SplitTunnel.check_ip(@bypass_vpn_query) }
+                    expect(bypass_vpn_result).to eq(vpn_ip)
+                end
+
+                # The rules apply again when it's turned back on
+                PiaCtl.set_unstable("splitTunnelEnabled", true)
+                bypass_vpn_result = Retriable.run(attempts: 5, delay: 1, expect: proc {|result| result != vpn_ip}) { SplitTunnel.check_ip(@bypass_vpn_query) }
+                expect(bypass_vpn_result).not_to eq(vpn_ip)
+                only_vpn_result = Retriable.run(attempts: 5, delay: 1, expect: vpn_ip) { SplitTunnel.check_ip(@only_vpn_query) }
+                expect(only_vpn_result).to eq(vpn_ip)
+            end
             it "When disconnected from VPN", :aggregate_failures do
                 SplitTunnel.setup_split_tunnel_default_route(defaultTunnelAction)
                 SplitTunnel.set_app_split_tunnel_rule(@os)
@@ -92,6 +121,67 @@ describe "Split tunnel" do
                 # An app added to use "Only VPN" should be able to connect to the internet when disconnected from VPN
                 bypass_vpn_result = Retriable.run(attempts: 5, delay: 1, expect: true) { SplitTunnel.can_connect(@bypass_vpn_query) }
                 expect(bypass_vpn_result).to be_truthy 
+            end
+            it "When an \"Only VPN\" app opened its socket before connecting" do
+                skip("Only applies to Windows") unless SystemUtil.windows?
+                PiaCtl.disconnect unless PiaCtl.get("connectionstate") == "Disconnected"
+                PiaCtl.set_unstable("splitTunnelEnabled", false)
+                app = UdpSocketApp.new
+                begin
+                    # The app has to work before the rules apply
+                    local_ip = app.wait_for_ip
+
+                    SplitTunnel.setup_split_tunnel_default_route(defaultTunnelAction)
+                    PiaCtl.set_unstable("splitTunnelRules", [{linkTarget: "", mode: "include", path: UdpSocketApp::PATH}])
+                    PiaCtl.connect
+                    sleep(2)
+
+                    # Its traffic can be blocked or use the VPN, but can't go outside the VPN
+                    expect(app.collect_ips(5)).not_to include(local_ip)
+                ensure
+                    app.stop
+                end
+            end
+            {
+                "split tunnel is turned off" => ["splitTunnelEnabled", false],
+                "an \"Only VPN\" app is removed" => ["splitTunnelRules", []],
+                "an \"Only VPN\" app is changed to \"Bypass VPN\"" =>
+                    ["splitTunnelRules", [{linkTarget: "", mode: "exclude", path: UdpSocketApp::PATH}]]
+            }.each do |change, (setting, value)|
+                it "When #{change} while connected, the app is limited to the VPN until reconnecting", :aggregate_failures do
+                    skip("Only applies to Windows") unless SystemUtil.windows?
+                    PiaCtl.disconnect unless PiaCtl.get("connectionstate") == "Disconnected"
+                    PiaCtl.set_unstable("splitTunnelEnabled", false)
+                    local_ip = UdpSocketApp.run { |app| app.wait_for_ip }
+
+                    SplitTunnel.setup_split_tunnel_default_route(defaultTunnelAction)
+                    PiaCtl.set_unstable("splitTunnelRules", [{linkTarget: "", mode: "include", path: UdpSocketApp::PATH}])
+                    PiaCtl.connect
+                    UdpSocketApp.run do |app|
+                        vpn_ip = app.wait_for_ip
+                        expect(vpn_ip).not_to eq(local_ip)
+
+                        PiaCtl.set_unstable(setting, value)
+                        # The app still works, and only uses the VPN
+                        expect(app.collect_ips(5).uniq).to eq([vpn_ip])
+                        # That's also true if it's restarted
+                        sleep(2)
+                        UdpSocketApp.run do |restarted_app|
+                            expect(restarted_app.wait_for_ip).to eq(vpn_ip)
+                            expect(restarted_app.collect_ips(3).uniq).to eq([vpn_ip])
+                        end
+                    end
+
+                    # The change applies after reconnecting.  Check this with
+                    # the changes that let the app connect outside the VPN.
+                    bypasses = value.is_a?(Array) && (value.any? || defaultTunnelAction == :bypassVpn)
+                    if bypasses
+                        PiaCtl.disconnect
+                        PiaCtl.connect
+                        sleep(2)
+                        UdpSocketApp.run { |app| expect(app.wait_for_ip).to eq(local_ip) }
+                    end
+                end
             end
         end
     end

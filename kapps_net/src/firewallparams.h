@@ -137,6 +137,10 @@ struct KAPPS_NET_EXPORT FirewallParams
     // in the app ID set.
     AppIdSet excludeApps;
     AppIdSet vpnOnlyApps;
+    // Whether the callout driver is tracking the processes of "VPN only" apps.
+    // If so, their connections outside the VPN are also blocked by process, which
+    // covers helper processes as soon as they start.
+    bool protectVpnOnlyProcesses;
 #endif
 
     std::set<std::string> bypassIpv4Subnets; // IPv4 subnets to bypass VPN

@@ -27,6 +27,7 @@ QtObject {
   readonly property string connectionState: NativeDaemon.state.connectionState
   readonly property int usingSlowInterval: NativeDaemon.state.usingSlowInterval
   readonly property bool needsReconnect: NativeDaemon.state.needsReconnect
+  readonly property bool vpnOnlyAppsHeld: NativeDaemon.state.vpnOnlyAppsHeld
   readonly property double bytesReceived: NativeDaemon.state.bytesReceived
   readonly property double bytesSent: NativeDaemon.state.bytesSent
   readonly property int forwardedPort: NativeDaemon.state.forwardedPort

@@ -862,8 +862,10 @@ void Daemon::RPC_applySettings(const QJsonObject &settings, bool reconnectIfNeed
     // If we're going to reconnect immediately, avoid a needsReconnect() blip in
     // state.  VPNConnection still internally detects that a reconnect is
     // needed so we will reconnect later.
-    if (!_state.needsReconnect() && !reconnectIfNeeded && _connection->needsReconnect())
-        _state.needsReconnect(true);
+    const bool needsReconnect = _connection->needsReconnect() || splitTunnelNeedsReconnect();
+    // This can also go back to false, if a split tunnel change was undone.
+    if (!needsReconnect || !reconnectIfNeeded)
+        _state.needsReconnect(needsReconnect);
 
     if (!success)
     {
@@ -889,7 +891,7 @@ void Daemon::RPC_applySettings(const QJsonObject &settings, bool reconnectIfNeed
     // reconnect, reconnect now.
     if(reconnectIfNeeded)
     {
-        if(_state.vpnEnabled() && _connection->needsReconnect())
+        if(_state.vpnEnabled() && needsReconnect)
         {
             qInfo() << "Reconnecting due to setting change with reconnectIfNeeded=true";
             Q_ASSERT(isActive());   // Class invariant, vpnEnabled() is cleared when inactive
@@ -913,7 +915,7 @@ void Daemon::RPC_applySettings(const QJsonObject &settings, bool reconnectIfNeed
         else
         {
             qInfo() << "Setting change had reconnectIfNeeded=true, but no reconnect was needed - enabled:"
-                << _state.vpnEnabled() << "- needsReconnect:" << _connection->needsReconnect();
+                << _state.vpnEnabled() << "- needsReconnect:" << needsReconnect;
         }
     }
 
@@ -2209,7 +2211,7 @@ void Daemon::vpnStateChanged(VPNConnection::State state,
         return;
     }
 
-    if (!_connection->needsReconnect())
+    if (!_connection->needsReconnect() && !splitTunnelNeedsReconnect())
         _state.needsReconnect(false);
     _state.connectionState(qEnumToString(state));
     _state.chosenTransport(chosenTransport);
@@ -3825,14 +3827,18 @@ Error Daemon::connectVPN(ServiceQuality::ConnectionSource source)
     // start reconnecting.
     _snoozeTimer.forceStopSnooze();
 
-    emit aboutToConnect();
+    // Check this before aboutToConnect(), a split tunnel change no longer needs
+    // a reconnect once we start one.
+    const bool forceReconnect = _state.needsReconnect() || splitTunnelNeedsReconnect();
+
+    emit aboutToConnect(source == ServiceQuality::ConnectionSource::Manual);
 
     _state.vpnEnabled(true);
 
     // VpnConnection::connectVPN() returns false if the VPN was already
     // enabled and no reconnect was needed.  In that case, do not log an
     // attempt event, since this request had no effect.
-    if(_connection->connectVPN(_state.needsReconnect()))
+    if(_connection->connectVPN(forceReconnect))
     {
         // A new connection attempt started - either the VPN wasn't enabled, or
         // it was and a reconnect was needed.
@@ -3845,7 +3851,7 @@ Error Daemon::connectVPN(ServiceQuality::ConnectionSource source)
             protocol = ServiceQuality::VpnProtocol::WireGuard;
         _pServiceQuality->vpnEnabled(protocol, source);
     }
-    _state.needsReconnect(false);
+    _state.needsReconnect(splitTunnelNeedsReconnect());
 
     // Clear any previous automation trigger since we've connected for some
     // other reason.  If this _was_ due to an automation trigger, then

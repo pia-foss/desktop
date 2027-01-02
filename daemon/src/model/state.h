@@ -202,6 +202,11 @@ public:
     JsonProperty(bool, usingSlowInterval);
     // Boolean indicating whether a reconnect is needed in order to apply settings changes.
     JsonProperty(bool, needsReconnect);
+    // Set if "Only VPN" apps that the user removed (or turned off with split
+    // tunnel) are still limited to the VPN until the next reconnect or
+    // disconnect.  needsReconnect is also set in this case.  Only used on
+    // Windows.
+    JsonProperty(bool, vpnOnlyAppsHeld);
     // Total number of bytes received over the VPN.
     JsonProperty(uint64_t, bytesReceived);
     // Total number of bytes sent over the VPN.

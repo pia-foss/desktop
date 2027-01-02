@@ -17,13 +17,17 @@
 // <https://www.gnu.org/licenses/>.
 
 #pragma once
+#include "win_calloutcontrol.h"
 #include "win_firewall.h"
+#include "win_processtrace.h"
 #include <kapps_core/src/win/win_com.h>
 #include <kapps_core/src/win/win_handle.h>
 #include <kapps_core/src/win/win_wait.h>
 #include <kapps_core/src/workqueue.h>
 #include <kapps_core/src/coresignal.h>
 #include <WbemIdl.h>
+#include <atomic>
+#include <memory>
 #include <set>
 #include <unordered_set>
 #include <unordered_map>
@@ -78,15 +82,27 @@ private:
     struct ProcessData
     {
         // Handle to the process - ensures that the PID isn't reused until we
-        // clean up our data following process exit.
+        // clean up our data following process exit.  Null if the process had
+        // already exited when we received its start event.
         WinHandle _procHandle;
-        // Waiter to signal us when the process exits
+        // Waiter to signal us when the process exits.  (This has to be
+        // destroyed before _procHandle is closed.)
         std::unique_ptr<core::WinSingleWait> _pWaiter;
         // The process's app ID, if one could be found
         std::shared_ptr<const AppIdKey> _pProcAppId;
+        // When we started tracking this process (FILETIME value)
+        std::uint64_t _addedTime;
         // The process's location in _excludedApps - used to remove this
         // process and to find the excluded app ID associated with this process.
         ExcludedApps_t::iterator _excludedAppPos;
+    };
+    // A process that was being tracked when its app rule was removed.
+    struct RemovedProcess
+    {
+        // _excludedAppPos isn't valid in this data
+        ProcessData _data;
+        // The app ID of the rule that was removed
+        std::shared_ptr<const AppIdKey> _pRuleAppId;
     };
 
     // This map contains data about the excluded processes, and also provides a
@@ -99,10 +115,16 @@ public:
     // WinSplitTunnelTracker provides this thread; the WinAppTrackers all share
     // it.
     WinAppTracker(SplitType type, core::WorkThread &cleanupThread);
+    ~WinAppTracker();
+    WinAppTracker(const WinAppTracker &) = delete;
+    WinAppTracker &operator=(const WinAppTracker &) = delete;
 
 public:
     // Get all the current known app IDs for this rule type.
     AppIdSet getAppIds() const;
+
+    // Get the processes that are being tracked, with the rule for each one.
+    std::vector<CalloutControl::Process> getProcesses() const;
 
     // Set the current split tunnel rules.  Returns true if we need to monitor
     // for process creation (returns false if there is no way processCreated()
@@ -110,9 +132,28 @@ public:
     // monitor when not needed).
     bool setSplitTunnelRules(const std::unordered_set<std::wstring> &executables);
 
+    // Set whether processExited() will be called for each process that exits.
+    // Otherwise, the tracker waits on each process handle.
+    void setExitEvents(bool exitEvents);
+
+    // A process has exited (ignored if it isn't tracked).  createTime is its
+    // creation time as a FILETIME value, since the PID could have been reused.
+    void processExited(Pid_t pid, std::uint64_t createTime);
+
+    // Remove processes that exited before a time (a FILETIME value, or
+    // UINT64_MAX to also remove any that can't be checked), since their exit
+    // events could have been missed.  Returns true if there are processes that
+    // have exited, but possibly not before that time.
+    bool removeExited(std::uint64_t beforeTime);
+
+    // A process with this PID was found.  If we're still tracking another one
+    // that had already exited, its exit event was missed.
+    void pidReused(Pid_t pid);
+
     // Check if a newly created process matches one of our app rules (directly,
     // not as a descendant).  If it does, this takes the process handle and app
-    // ID - there's no need to check any other trackers in that case.
+    // ID - there's no need to check any other trackers in that case.  (The app
+    // ID indicates this to the caller, the handle may have been null already.)
     void checkMatchingProcess(WinHandle &procHandle,
                               std::shared_ptr<AppIdKey> &pAppId, Pid_t pid);
 
@@ -141,6 +182,9 @@ public:
 
 private:
     void dumpNoLock() const;
+    // Destroy process data on the cleanup thread.  Destroying a WinSingleWait
+    // waits for its callback, and the callback locks _mutex.
+    void cleanupProcess(ProcessData &data);
     void addSplitProcess(ExcludedApps_t::iterator itMatchingApp,
                          WinHandle procHandle, Pid_t pid,
                          std::shared_ptr<AppIdKey> pAppId);
@@ -159,12 +203,20 @@ private:
     // Returns the position in _apps if it is, or the end() iterator if it
     // isn't.
     ExcludedApps_t::iterator isAppDescendant(Pid_t parentPid, const std::wstring &imgPath);
-    // A process has exited - connected to the QWinEventNotifiers.
+    // A process has exited - called by the waiters.
     void onProcessExited(HANDLE procHandle);
+    // Remove a process from _removedProcesses, if it's there
+    void removeRemembered(Pid_t pid);
+    // Remove a process from _procData and its app
+    void removeProcess(ProcDataMap::iterator itProcData);
 
 public:
     // Signal indicating that app IDs in the tracker have changed.
     core::ThreadSignal<> appIdsChanged;
+    // A process is being tracked now.  (This isn't signaled for processes that
+    // are tracked again by setSplitTunnelRules().)  _mutex is locked, so don't
+    // call the tracker from this signal.
+    core::ThreadSignal<const CalloutControl::Process &> processAdded;
 
 private:
     const SplitType _type;
@@ -175,7 +227,12 @@ private:
     // These are the current app IDs for this rule type, along with all PIDs
     // currently associated with those app IDs.
     ExcludedApps_t _apps;
-    std::unordered_map<Pid_t, ProcessData> _procData;
+    ProcDataMap _procData;
+    // Processes that are still running, but whose app rule was removed.  They're
+    // tracked again if the rule comes back (such as when split tunnel is turned
+    // off and on), since we can't match a helper if its launcher has exited.
+    std::unordered_map<Pid_t, RemovedProcess> _removedProcesses;
+    bool _exitEvents;
 };
 
 // WinSplitTunnelTracker managers WinAppTracker objects for each type of split
@@ -191,6 +248,8 @@ public:
 
 private:
     std::wstring getProcImagePath(const WinHandle &procHandle) const;
+    // Get a path that can be used with Win32 APIs from an NT path
+    std::wstring getNtImagePath(const std::wstring &ntPath) const;
     // Get the app ID for a process (empty if it can't be retrieved).
     std::shared_ptr<AppIdKey> getProcAppId(const WinHandle &procHandle) const;
 
@@ -203,22 +262,40 @@ public:
     AppIdSet getExcludedAppIds() const;
     AppIdSet getVpnOnlyAppIds() const;
 
+    // Get the processes that are known to belong to "VPN only" apps.
+    std::vector<CalloutControl::Process> getVpnOnlyProcesses() const;
+
     // Set the current split tunnel rules.  Returns true if we need to monitor
     // for process creation (if any rule type returned true).
     bool setSplitTunnelRules(const std::unordered_set<std::wstring> &excludedExes,
                              const std::unordered_set<std::wstring> &vpnOnlyExes);
 
-    // A process has been created.
+    // A process has been created.  The same process can be reported more than
+    // once, since a scan of running processes can overlap with creation events.
+    //
+    // If the process has already exited, procHandle can be null if the NT path
+    // to its executable is known.  parentHandle can be null if the parent can't
+    // be opened.
     void processCreated(WinHandle procHandle, Pid_t pid,
-                        WinHandle parentHandle, Pid_t parentPid);
+                        WinHandle parentHandle, Pid_t parentPid,
+                        const std::wstring &ntImagePath = {});
+
+    // See WinAppTracker
+    void setExitEvents(bool exitEvents);
+    void processExited(Pid_t pid, std::uint64_t createTime);
+    bool removeExited(std::uint64_t beforeTime);
 
     void dump() const;
 
 public:
     // The set of app IDs has changed.
     core::ThreadSignal<> appIdsChanged;
+    // See WinAppTracker::processAdded
+    core::ThreadSignal<const CalloutControl::Process &> vpnOnlyProcessAdded;
 
 private:
+    // Serializes processCreated(), which checks each tracker in several steps
+    std::mutex _processCreatedMutex;
     // Cleanup thread provided to each WinAppTracker so they can clean up
     // WinSingleWait objects that have triggered.
     core::WorkThread _cleanupThread;
@@ -242,9 +319,16 @@ private:
 // we watch what the app does at runtime.
 //
 // Most of the implementation of WinAppMonitor is delegated to
-// WinSplitTunnelTracker and WinAppTracker.  WinAppMonitor itself handle the
-// connection to WMI - it creates the WbemEventSink when any rules are active,
-// and deactivates it if it's no longer needed.
+// WinSplitTunnelTracker and WinAppTracker.  WinAppMonitor itself handles the
+// source of process events - it starts a WinProcessTrace when any rules are
+// active, and stops it if it's no longer needed.
+//
+// If WinProcessTrace can't be started, WinAppMonitor polls WMI instead using
+// WbemEventSink.  That uses much more CPU time, and it can miss processes that
+// exit quickly.
+//
+// Starting these and checking running processes can take a while, so this
+// happens on a worker thread.
 class KAPPS_NET_EXPORT WinAppMonitor
 {
 private:
@@ -255,15 +339,37 @@ public:
     ~WinAppMonitor();
 
 private:
-    void activate();
+    // These are only used on the worker thread.
+
+    // Start or stop monitoring to match the current rules
+    void updateMonitor();
+    bool connectWmi();
+    bool activate();
+    bool activateTrace();
+    bool activateWmi();
     void deactivate();
+    // Check the processes that are already running.  Returns false if that
+    // failed, or if it was interrupted because _activation has changed.
+    bool scanRunningProcesses(unsigned activation);
+    // Events from WinProcessTrace
+    void traceProcessStarted(const WinProcessTrace::ProcessStart &process);
+    // If exit events were missed, remove those processes once it's safe.
+    // eventTime is the time of the event being handled.
+    void removeMissedExits(std::uint64_t eventTime);
+    void traceEventsLost(unsigned traceId);
+    void traceFailed(unsigned traceId);
 
 public:
     // Get the current excluded app IDs; see WinAppTracker.
     AppIdSet getExcludedAppIds() const {return _tracker.getExcludedAppIds();}
     AppIdSet getVpnOnlyAppIds() const {return _tracker.getVpnOnlyAppIds();}
+    // Get the "VPN only" processes that are known now, for CalloutControl.
+    // vpnOnlyProcessAdded is signaled for each one that's found later.
+    std::vector<CalloutControl::Process> getVpnOnlyProcesses() const
+        {return _tracker.getVpnOnlyProcesses();}
 
-    // Set the current split tunnel rules
+    // Set the current split tunnel rules.  Processes that are already running
+    // are found asynchronously; appIdsChanged is signaled if there are any.
     void setSplitTunnelRules(const std::unordered_set<std::wstring> &excludedExes,
                              const std::unordered_set<std::wstring> &vpnOnlyExes);
 
@@ -275,19 +381,51 @@ public:
     // with getExcludedAppIds().)
     //
     // Note that this can be invoked from a number of different threads - the
-    // WMI thread, thread pool threads, or even the product's thread (during
-    // setSplitTunnelRules).  The connected function should typically just queue
-    // a notification to the product's thread.
+    // WMI thread, our worker thread, thread pool threads, or even the product's
+    // thread (during setSplitTunnelRules).  The connected function should
+    // typically just queue a notification to the product's thread.
     core::ThreadSignal<> appIdsChanged;
+
+    // A process belonging to a "VPN only" app was found, other than during
+    // setSplitTunnelRules() - get those with getVpnOnlyProcesses().  This is
+    // also invoked from different threads, and must not call WinAppMonitor.
+    core::ThreadSignal<const CalloutControl::Process &> vpnOnlyProcessAdded;
 
 private:
     WinSplitTunnelTracker _tracker;
-    // IWbemServices is loaded at startup, this is always valid if we were able
-    // to connect to WMI.
+    // Whether the current rules need the monitor
+    std::atomic<bool> _monitorNeeded;
+    // Incremented each time _monitorNeeded changes
+    std::atomic<unsigned> _activation;
+    // The current source of process events (for dump())
+    std::atomic<const char *> _pSource;
+    // Held while handling an event from WinProcessTrace, and while starting the
+    // trace and scanning running processes, so events wait for the scan.  Don't
+    // hold this when stopping the trace, that waits for events being handled.
+    std::mutex _traceEventMutex;
+    // Exit events before this time could have been missed, 0 if none were (see
+    // removeMissedExits()).  Protected by _traceEventMutex.
+    std::uint64_t _removeExitedBefore;
+
+    // The remaining members are only used on the worker thread.
+
+    // The last _activation when running processes were checked, or 0 if they
+    // have to be checked again
+    unsigned _scannedActivation;
+    // Identifies the current _pTrace, so work queued by an earlier one is ignored
+    unsigned _traceId;
+    std::unique_ptr<WinComInit> _pComInit;
+    // The process trace - created only when monitoring is active.
+    std::unique_ptr<WinProcessTrace> _pTrace;
+    // IWbemServices is valid once we have connected to WMI.
     WinComPtr<IWbemServices> _pSvcs;
-    // The sink and stub are created only when notifications are active.
+    // The sink and stub are created only when monitoring is active and the
+    // process trace couldn't be started.
     WinComPtr<WbemEventSink> _pSink;
     WinComPtr<IWbemObjectSink> _pSinkStubSink;
+
+    // Declared last, so the thread stops before anything it uses is destroyed
+    core::WorkThread _worker;
 };
 
 }}
